@@ -1,27 +1,33 @@
-"""
-FastAPI backend for FAQ document processing system.
-Provides endpoints for retrieving console/subconsole options and compiling documents.
-"""
+"""FastAPI backend for FAQ document compilation and result publication."""
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 import oracledb
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-
-# Load environment variables from .env file
-load_dotenv()
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-# Configure daily log files
-log_dir = Path("logs")
+from src.results.publisher import (
+    PublicationError,
+    publish_bundle,
+    retry_spool,
+    spool_bundle,
+)
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+log_dir = PROJECT_ROOT / "logs"
 log_dir.mkdir(exist_ok=True)
 log_filename = f"api_{datetime.now().strftime('%Y-%m-%d')}.log"
 logging.basicConfig(
@@ -35,7 +41,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="FAQ Compilation API", version="1.0.0")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -47,33 +52,24 @@ app.add_middleware(
 DB_DSN = os.getenv("DB_DSN", "192.168.30.43:1521/OPENBI2")
 DB_USER = os.getenv("DB_USER", "UNI_REPOS")
 DB_PASS = os.getenv("DB_PASS", "UNI_REPOS")
+RESULTS_SERVICE_URL = os.getenv("RESULTS_SERVICE_URL", "http://localhost:8100").rstrip("/")
+RESULTS_PUBLIC_URL = os.getenv("RESULTS_PUBLIC_URL", RESULTS_SERVICE_URL).rstrip("/")
+RESULTS_PUBLISH_TOKEN = os.getenv("RESULTS_PUBLISH_TOKEN", "")
+MAX_DOCX_BYTES = int(os.getenv("MAX_DOCX_BYTES", str(100 * 1024 * 1024)))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 def get_db_connection():
-    """
-    Create and return a database connection.
-
-    Returns:
-        Oracle database connection object
-    """
+    """Create and return an Oracle connection for lookup and health endpoints."""
     try:
-        conn = oracledb.connect(user=DB_USER, password=DB_PASS, dsn=DB_DSN)
-        return conn
-    except Exception as e:
-        logger.error(f"Database connection failed: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Database connection failed: {str(e)}"
-        )
+        return oracledb.connect(user=DB_USER, password=DB_PASS, dsn=DB_DSN)
+    except Exception as exc:
+        logger.error("Database connection failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database connection failed") from exc
 
 
 @app.get("/")
 async def root():
-    """
-    Root endpoint providing API information.
-
-    Returns:
-        JSON with API name and available endpoints
-    """
     return {
         "message": "FAQ Compilation API",
         "endpoints": {
@@ -86,38 +82,29 @@ async def root():
 
 @app.get("/options/console")
 async def get_console_options():
-    """
-    Retrieve all console options from the database.
-
-    Returns:
-        List of console options with id, desc_eng, and desc_nat
-    """
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-
-        query = """
-        SELECT ID, DESC_ENG, DESC_NAT 
-        FROM UNI_REPOS.PIO_CONSOLE 
-        ORDER BY ID
-        """
-        cursor.execute(query)
-
-        results = []
-        for row in cursor:
-            results.append({"id": row[0], "desc_eng": row[1], "desc_nat": row[2]})
-
-        cursor.close()
-        logger.info(f"Retrieved {len(results)} console options")
-        return {"consoles": results}
-
-    except Exception as e:
-        logger.error(f"Error fetching console options: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Error fetching console options: {str(e)}"
+        cursor.execute(
+            """
+            SELECT ID, DESC_ENG, DESC_NAT
+            FROM UNI_REPOS.PIO_CONSOLE
+            ORDER BY ID
+            """
         )
-
+        results = [
+            {"id": row[0], "desc_eng": row[1], "desc_nat": row[2]}
+            for row in cursor
+        ]
+        cursor.close()
+        logger.info("Retrieved %d console options", len(results))
+        return {"consoles": results}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error fetching console options: %s", exc)
+        raise HTTPException(status_code=500, detail="Error fetching console options") from exc
     finally:
         if conn:
             conn.close()
@@ -125,44 +112,35 @@ async def get_console_options():
 
 @app.get("/options/subconsole/{console_id}")
 async def get_subconsole_options(console_id: int):
-    """
-    Retrieve subconsole options filtered by console_id.
-
-    Args:
-        console_id: The ID of the parent console
-
-    Returns:
-        List of subconsole options with id, desc_eng, and desc_nat
-    """
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-
-        query = """
-        SELECT ID, DESC_ENG, DESC_NAT 
-        FROM UNI_REPOS.PIO_SUB_CONSOLE 
-        WHERE CONSOLE_ID = :console_id
-        ORDER BY ID
-        """
-        cursor.execute(query, {"console_id": console_id})
-
-        results = []
-        for row in cursor:
-            results.append({"id": row[0], "desc_eng": row[1], "desc_nat": row[2]})
-
+        cursor.execute(
+            """
+            SELECT ID, DESC_ENG, DESC_NAT
+            FROM UNI_REPOS.PIO_SUB_CONSOLE
+            WHERE CONSOLE_ID = :console_id
+            ORDER BY ID
+            """,
+            {"console_id": console_id},
+        )
+        results = [
+            {"id": row[0], "desc_eng": row[1], "desc_nat": row[2]}
+            for row in cursor
+        ]
         cursor.close()
         logger.info(
-            f"Retrieved {len(results)} subconsole options for console {console_id}"
+            "Retrieved %d subconsole options for console %d",
+            len(results),
+            console_id,
         )
         return {"subconsoles": results}
-
-    except Exception as e:
-        logger.error(f"Error fetching subconsole options: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Error fetching subconsole options: {str(e)}"
-        )
-
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error fetching subconsole options: %s", exc)
+        raise HTTPException(status_code=500, detail="Error fetching subconsole options") from exc
     finally:
         if conn:
             conn.close()
@@ -184,71 +162,55 @@ async def compile_document(
     qmin: int = Form(default=3),
     qmax: int = Form(default=8),
     q_max_words: int = Form(default=12),
-    seq_ans: str = Form(default=""),
-    seq_faq: str = Form(default=""),
-    db_schema: str = Form(default="UNI_REPOS"),
-    db_table_answers: str = Form(default="CHATBOT_ANSWERS"),
-    db_table_questions: str = Form(default="USER_MANUAL_FAQ"),
 ):
-    """
-    Compile a DOCX document into FAQ format and insert into database.
-
-    Args:
-        file: The DOCX file to process
-        console_id: Console code
-        sub_console_id: Sub-console code
-        country: Country code
-        inst: Institution code
-        lang: Language ID (1=English, 2=Arabic, etc.)
-        answers_to: Target language for answers (AR or OTH)
-        bank_map: Bank mapping code (optional)
-        gen_questions: Whether to generate questions using LLM
-        lm_base: LLM API base URL
-        lm_model: LLM model name
-        qmin: Minimum questions per section
-        qmax: Maximum questions per section
-        q_max_words: Maximum words per question
-        seq_ans: Sequence name for answers table
-        seq_faq: Sequence name for FAQ table
-
-    Returns:
-        JSON with success status and details
-    """
+    """Compile an uploaded DOCX and publish or spool its exported result."""
     temp_dir = None
-    temp_file_path = None
-
+    work_dir = None
+    job_dir = None
+    bundle_path = None
+    artifacts_secured = False
     try:
-        if not file.filename.endswith(".docx"):
+        safe_filename = Path((file.filename or "").replace("\\", "/")).name
+        if not safe_filename or Path(safe_filename).suffix.lower() != ".docx":
             raise HTTPException(status_code=400, detail="Only DOCX files are supported")
+        if qmin <= 0 or qmax <= 0 or q_max_words <= 0:
+            raise HTTPException(status_code=400, detail="Question settings must be positive")
+        if qmin > qmax:
+            raise HTTPException(status_code=400, detail="qmin must not exceed qmax")
+        if answers_to not in {"AR", "OTH"}:
+            raise HTTPException(status_code=400, detail="answers_to must be AR or OTH")
 
-        temp_dir = tempfile.mkdtemp()
-        temp_file_path = Path(temp_dir) / file.filename
+        job_id = uuid.uuid4().hex
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
+        source_path = temp_dir / safe_filename
+        size = 0
+        with source_path.open("wb") as target:
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                size += len(chunk)
+                if size > MAX_DOCX_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"DOCX exceeds the {MAX_DOCX_BYTES // (1024 * 1024)} MiB limit",
+                    )
+                target.write(chunk)
+        logger.info("Received DOCX for job %s (%d bytes)", job_id, size)
 
-        with open(temp_file_path, "wb") as f:
-            content = await file.read()
-            f.write(content)
-
-        logger.info(f"Saved uploaded file: {temp_file_path}")
-
-        output_dir = Path("output")
-        output_dir.mkdir(exist_ok=True)
-
-        fragments_path = output_dir / "faq_fragments.html"
-        questions_path = output_dir / "questions.jsonl"
-
+        work_dir = PROJECT_ROOT / "output" / "work" / job_id
+        jobs_dir = PROJECT_ROOT / "output" / "jobs"
+        job_dir = jobs_dir / job_id
         command = [
             sys.executable,
-            "main.py",
+            str(PROJECT_ROOT / "main.py"),
             "--in",
-            str(temp_file_path),
+            str(source_path),
             "--out",
-            str(output_dir),
+            str(work_dir),
             "--mode",
             "concat",
-            "--fragments",
-            str(fragments_path),
-            "--questions-jsonl",
-            str(questions_path),
+            "--job-id",
+            job_id,
+            "--jobs-dir",
+            str(jobs_dir),
             "--country",
             str(country),
             "--inst",
@@ -263,107 +225,105 @@ async def compile_document(
             bank_map,
             "--answers-to",
             answers_to,
-            "--db-insert",
+            "--lm-base",
+            lm_base,
+            "--lm-model",
+            lm_model,
+            "--qmin",
+            str(qmin),
+            "--qmax",
+            str(qmax),
+            "--q-max-words",
+            str(q_max_words),
         ]
-
         if gen_questions:
-            command.extend(
-                [
-                    "--gen-questions",
-                    "--lm-base",
-                    lm_base,
-                    "--lm-model",
-                    lm_model,
-                    "--qmin",
-                    str(qmin),
-                    "--qmax",
-                    str(qmax),
-                    "--q-max-words",
-                    str(q_max_words),
-                ]
-            )
+            command.append("--gen-questions")
 
-        if seq_ans:
-            command.extend(["--seq-ans", seq_ans])
-        if seq_faq:
-            command.extend(["--seq-faq", seq_faq])
-        if db_schema:
-            command.extend(["--db-schema", db_schema])
-        if db_table_answers:
-            command.extend(["--db-table-answers", db_table_answers])
-        if db_table_questions:
-            command.extend(["--db-table-questions", db_table_questions])
-
-        logger.info(f"Executing command: {' '.join(command)}")
-        logger.info("=" * 60)
-        logger.info("Starting document compilation process...")
-        logger.info("CHECK logs/faq_processing.log FOR DETAILED PROGRESS")
-        logger.info("=" * 60)
-
-        result = subprocess.run(command, capture_output=False, text=True, timeout=3600)
-
-        logger.info("=" * 60)
+        logger.info("Starting compilation for job %s", job_id)
+        result = subprocess.run(command, cwd=PROJECT_ROOT, timeout=3600)
         if result.returncode != 0:
-            logger.error(f"Command failed with return code {result.returncode}")
-            logger.error("Check logs/faq_processing.log for details")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Compilation failed with return code {result.returncode}. Check logs/faq_processing.log for details.",
+            logger.error("Compilation failed for job %s with code %d", job_id, result.returncode)
+            raise HTTPException(status_code=500, detail="Document compilation failed")
+
+        bundle_path = jobs_dir / f"{job_id}.zip"
+        if not bundle_path.is_file():
+            raise HTTPException(status_code=500, detail="Compilation did not produce a result bundle")
+
+        spool_dir = PROJECT_ROOT / "output" / "spool"
+        publication_status = "pending"
+        message = "Compilation completed; publication is queued for retry."
+        if RESULTS_PUBLISH_TOKEN:
+            retry_statuses = retry_spool(
+                spool_dir, RESULTS_SERVICE_URL, RESULTS_PUBLISH_TOKEN
             )
+            if retry_statuses:
+                logger.info("Retried %d pending result bundles", len(retry_statuses))
+            try:
+                publish_bundle(
+                    bundle_path, RESULTS_SERVICE_URL, RESULTS_PUBLISH_TOKEN
+                )
+                publication_status = "published"
+                message = "Document compiled and published successfully."
+                artifacts_secured = True
+            except PublicationError as exc:
+                logger.warning("Publication failed for job %s: %s", job_id, exc)
+                try:
+                    spool_bundle(bundle_path, spool_dir)
+                    artifacts_secured = True
+                except OSError as spool_exc:
+                    logger.error("Could not spool job %s: %s", job_id, spool_exc)
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Compilation succeeded, but publication could not be queued",
+                    ) from spool_exc
+        else:
+            logger.info("Publication token is not configured; spooling job %s", job_id)
+            try:
+                spool_bundle(bundle_path, spool_dir)
+                artifacts_secured = True
+            except OSError as exc:
+                logger.error("Could not spool job %s: %s", job_id, exc)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Compilation succeeded, but publication could not be queued",
+                ) from exc
 
-        logger.info("Document compiled successfully")
-        logger.info("Check logs/faq_processing.log for full details")
-        logger.info("=" * 60)
-
-        return {
+        response = {
             "status": "success",
-            "message": "Document compiled and inserted into database successfully",
-            "details": {
-                "file": file.filename,
-                "console_id": console_id,
-                "sub_console_id": sub_console_id,
-                "country": country,
-                "inst": inst,
-                "lang": lang,
-                "answers_to": answers_to,
-                "fragments_output": str(fragments_path),
-                "questions_output": str(questions_path),
-            },
-            "output": "Check API terminal for detailed logs",
+            "message": message,
+            "job_id": job_id,
+            "publication_status": publication_status,
         }
-
-    except subprocess.TimeoutExpired:
-        logger.error("Command execution timeout")
-        raise HTTPException(
-            status_code=504, detail="Compilation timeout - operation took too long"
-        )
-
-    except Exception as e:
-        logger.error(f"Compilation error: {e}")
-        raise HTTPException(status_code=500, detail=f"Compilation error: {str(e)}")
-
+        if publication_status == "published":
+            response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"
+        return response
+    except HTTPException:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        logger.error("Compilation timed out")
+        raise HTTPException(status_code=504, detail="Compilation timed out") from exc
+    except Exception as exc:
+        logger.exception("Compilation error")
+        raise HTTPException(status_code=500, detail="Compilation error") from exc
     finally:
-        if temp_file_path and temp_file_path.exists():
-            try:
-                temp_file_path.unlink()
-            except Exception as e:
-                logger.warning(f"Failed to delete temp file: {e}")
-
-        if temp_dir and Path(temp_dir).exists():
-            try:
-                Path(temp_dir).rmdir()
-            except Exception as e:
-                logger.warning(f"Failed to delete temp directory: {e}")
+        try:
+            await file.close()
+        except Exception as exc:
+            logger.warning("Could not close uploaded file: %s", exc)
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        if artifacts_secured:
+            if job_dir is not None:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            if bundle_path is not None:
+                bundle_path.unlink(missing_ok=True)
 
 
 @app.get("/health")
 async def health_check():
-    """
-    Health check endpoint to verify API and database connectivity.
-
-    Returns:
-        JSON with status and database connection state
-    """
+    """Verify API and Oracle lookup connectivity."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -371,15 +331,14 @@ async def health_check():
         cursor.fetchone()
         cursor.close()
         conn.close()
-
         return {"status": "healthy", "database": "connected"}
-    except Exception as e:
+    except Exception as exc:
         return JSONResponse(
             status_code=503,
             content={
                 "status": "unhealthy",
                 "database": "disconnected",
-                "error": str(e),
+                "error": str(exc),
             },
         )
 
@@ -387,4 +346,4 @@ async def health_check():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("interface_api:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("interface_api:app", host="0.0.0.0", port=8000, reload=False)

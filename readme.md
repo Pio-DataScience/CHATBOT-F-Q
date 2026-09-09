@@ -1,46 +1,178 @@
 # FAQ Document Processing System
 
-## Quick Start
+This system converts DOCX manuals into versioned JSON result packages. Each document becomes an isolated job that can be viewed and downloaded from an authenticated internal results portal. Oracle is used only to retrieve console and sub-console options; generated FAQ results are no longer inserted into Oracle.
 
-### 1. Setup LM Studio (Required for Question Generation)
-See **[LM_STUDIO_SETUP.md](LM_STUDIO_SETUP.md)** for complete instructions.
+## Architecture
 
-**Quick summary:**
-- Install LM Studio from https://lmstudio.ai/
-- Download any model (e.g., Llama 3.2 3B)
-- Load the model and start local server on port 1234
+```text
+Streamlit GUI :8501
+    -> Compiler API :8000
+        -> DOCX conversion and optional LM Studio generation :1234
+        -> complete JSON, section shards, 10 MiB shards, assets, source DOCX
+        -> authenticated publication
+    -> Results service and portal :8100
+```
 
-### 2. Run the Application
+If publication is temporarily unavailable, completed ZIP packages remain under `output/spool/` and are retried by the next compilation. Email attachments are not required; send users the portal URL instead.
+
+## Installation
+
+Python 3.11 is recommended.
 
 ```powershell
-.\start_network.ps1
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.template .env
 ```
 
-This will:
-- Auto-detect your network IP
-- Start the API server
-- Start the GUI
-- Open your browser
+Update `.env` with the Oracle lookup credentials, LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
 
-### 3. Share with Team
+## First-Time Setup
 
-Share this URL with your team:
-```
-http://192.168.30.10:8501
+Initialize the results catalog and create the first portal administrator:
+
+```powershell
+.\.venv\Scripts\python.exe -m results_service.cli create-admin admin
 ```
 
-## Documentation
+Create the token used by the compiler API to publish packages:
 
-- **[LM_STUDIO_SETUP.md](LM_STUDIO_SETUP.md)** - How to setup LM Studio for question generation
-- **[NETWORK_FIX.md](NETWORK_FIX.md)** - Network configuration for this machine
-- **[doc/CORRECT_NETWORK_SETUP.md](doc/CORRECT_NETWORK_SETUP.md)** - Detailed network setup guide
-- **[doc/README_INTERFACE.md](doc/README_INTERFACE.md)** - Interface documentation
-- **[doc/QUICK_START.md](doc/QUICK_START.md)** - Quick start guide
+```powershell
+.\.venv\Scripts\python.exe -m results_service.cli create-token compiler --scope publish
+```
+
+The token is displayed once. Put it in the local `.env` file:
+
+```dotenv
+RESULTS_PUBLISH_TOKEN=rs_replace_with_generated_token
+```
+
+Create accounts for team members as needed:
+
+```powershell
+.\.venv\Scripts\python.exe -m results_service.cli create-user username
+.\.venv\Scripts\python.exe -m results_service.cli list-users
+```
+
+Account maintenance commands include `set-password`, `enable-user`, and `disable-user`. Disabling an account or resetting its password ends its existing sessions.
+
+For a downstream system, create a read-only token:
+
+```powershell
+.\.venv\Scripts\python.exe -m results_service.cli create-token downstream-name --scope read
+```
+
+Use `list-tokens` to review token status and `revoke-token NAME` to revoke a publisher or consumer token.
+
+## Running Locally
+
+From CMD, start the results service, compiler API, and GUI together without PowerShell or batch scripts:
+
+```bat
+python start_system.py --local
+```
+
+The launcher automatically uses `.venv\Scripts\python.exe` when it exists. Press `Ctrl+C` once to stop all three services.
+
+The older batch launcher remains available:
+
+```bat
+start_interface.bat
+```
+
+Local endpoints:
+
+- Compiler GUI: `http://localhost:8501`
+- Compiler API: `http://localhost:8000`
+- Compiler API documentation: `http://localhost:8000/docs`
+- Results portal: `http://localhost:8100/results`
+- Results API documentation: `http://localhost:8100/docs`
+- Results service health: `http://localhost:8100/health`
+
+LM Studio is required only when AI question generation is selected. Its OpenAI-compatible API defaults to `http://localhost:1234/v1`.
+
+## Running On The Network
+
+From CMD:
+
+```bat
+python start_system.py
+```
+
+The Python launcher detects the server LAN address, starts all services, opens the GUI, and configures network-accessible result links. Use `python start_system.py --help` for address, port, browser, and startup-check options. Allow inbound TCP ports `8000`, `8100`, and `8501` in the Windows firewall.
+
+To validate dependencies and port availability without starting anything:
+
+```bat
+python start_system.py --check
+```
+
+The older PowerShell launcher remains available as `start_network.ps1`.
+
+For production use, place the results service behind an HTTPS reverse proxy and then set:
+
+```dotenv
+RESULTS_PUBLIC_URL=https://results.internal.example
+RESULTS_SECURE_COOKIES=true
+```
+
+The compiler can continue using the private server URL in `RESULTS_SERVICE_URL`.
+
+## Result Package
+
+Each job is immutable and has this layout:
+
+```text
+<job-id>/
+  manifest.json
+  source/original.docx
+  complete/result.json
+  shards/sections/000001-<slug>.json
+  shards/size/part-0001.json
+  assets/<sha256>.<extension>
+```
+
+`complete/result.json` is the canonical ordered result. Section shards contain one FAQ section each. Size shards contain complete sections and target a maximum of 10 MiB; a single section larger than that remains intact and is marked `oversized: true`.
+
+The manifest lists every artifact with its UTF-8 byte size, SHA-256 checksum, and record count. Embedded DOCX images are extracted into `assets/` and referenced by relative path from answer HTML.
+
+See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
+
+## Team Workflow
+
+1. An operator uploads a DOCX through the compiler GUI.
+2. The GUI returns a job ID and a portal link when publication completes.
+3. Any authenticated user can open the results catalog, filter jobs, inspect ordered sections, and download individual artifacts or the complete ZIP.
+4. Automated consumers use a read token and the `/api/v1` endpoints.
+5. Only administrators can delete jobs. Jobs are retained until explicitly deleted.
+
+## CLI Export
+
+The converter can generate a local job package without the web interface:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --gen-questions --lm-model qwen/qwen3-8b
+```
+
+Omit `--gen-questions` to export headings and answers without generated alternatives.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m compileall -q main.py interface_api.py interface_gui.py src results_service
+.\.venv\Scripts\python.exe -m pip check
+```
+
+## Backup
+
+Back up the complete directory configured by `RESULTS_STORAGE_DIR` while the service is stopped. It contains the SQLite catalog, imported job directories, and downloadable bundles. The default is `results_data/`.
 
 ## Troubleshooting
 
-### "Connection refused" on port 1234
-LM Studio is not running. See [LM_STUDIO_SETUP.md](LM_STUDIO_SETUP.md)
-
-### Team cannot access the interface
-Check your firewall and IP address. See [NETWORK_FIX.md](NETWORK_FIX.md)
+- A result marked **Pending** is safely stored under `output/spool/`. Confirm the results service is reachable and `RESULTS_PUBLISH_TOKEN` is correct, then run another compilation to trigger retries.
+- Pending bundles can also be retried directly with `.\.venv\Scripts\python.exe retry_results.py`.
+- If portal login is unavailable, create or list accounts with `python -m results_service.cli`.
+- If console options do not load, verify `DB_DSN`, `DB_USER`, and `DB_PASS`; Oracle remains required for those lookup endpoints.
+- If AI alternatives fail, verify LM Studio is running and the selected model is loaded. The job still contains the original heading question.

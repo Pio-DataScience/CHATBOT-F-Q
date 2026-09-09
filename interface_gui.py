@@ -1,82 +1,40 @@
-"""
-Streamlit GUI for FAQ document processing system.
-Provides user interface for document upload and compilation.
-"""
+"""Streamlit GUI for FAQ document compilation and publication."""
 
 import os
 
 import requests
 import streamlit as st
 
+
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 
 
 def load_console_options():
-    """
-    L        params = {
-            "console_id": console_id,
-            "sub_console_id": sub_console_id,
-            "country": country,
-            "inst": inst,
-            "lang": lang,
-            "answers_to": answers_to_code,
-            "bank_map": bank_map,
-            "gen_questions": True,
-            "lm_base": lm_base,
-            "lm_model": lm_model,
-            "qmin": qmin,
-            "qmax": qmax,
-            "q_max_words": q_max_words,
-            "seq_ans": seq_ans,
-            "seq_faq": seq_faq
-        }ns from the API.
-
-    Returns:
-        List of console dictionaries or empty list on error
-    """
+    """Load console options from the API."""
     try:
         response = requests.get(f"{API_BASE_URL}/options/console", timeout=10)
         response.raise_for_status()
-        data = response.json()
-        return data.get("consoles", [])
-    except requests.exceptions.RequestException as e:
-        st.error(f"Failed to load console options: {str(e)}")
+        return response.json().get("consoles", [])
+    except requests.exceptions.RequestException as exc:
+        st.error(f"Failed to load console options: {exc}")
         return []
 
 
 def load_subconsole_options(console_id):
-    """
-    Load subconsole options for a given console from the API.
-
-    Args:
-        console_id: The ID of the parent console
-
-    Returns:
-        List of subconsole dictionaries or empty list on error
-    """
+    """Load subconsole options for a console from the API."""
     try:
         response = requests.get(
             f"{API_BASE_URL}/options/subconsole/{console_id}", timeout=10
         )
         response.raise_for_status()
-        data = response.json()
-        return data.get("subconsoles", [])
-    except requests.exceptions.RequestException as e:
-        st.error(f"Failed to load subconsole options: {str(e)}")
+        return response.json().get("subconsoles", [])
+    except requests.exceptions.RequestException as exc:
+        st.error(f"Failed to load subconsole options: {exc}")
         return []
 
 
 def compile_document(file, params):
-    """
-    Send document and parameters to the API for compilation.
-
-    Args:
-        file: The uploaded file object
-        params: Dictionary of compilation parameters
-
-    Returns:
-        API response JSON or None on error
-    """
+    """Send a document and compilation parameters to the API."""
     try:
         files = {
             "file": (
@@ -85,242 +43,123 @@ def compile_document(file, params):
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
         }
-
-        form_data = {
-            "console_id": params["console_id"],
-            "sub_console_id": params["sub_console_id"],
-            "country": params["country"],
-            "inst": params["inst"],
-            "lang": params["lang"],
-            "answers_to": params["answers_to"],
-            "bank_map": params.get("bank_map", ""),
-            "gen_questions": params.get("gen_questions", False),
-            "lm_base": params.get("lm_base", "http://localhost:1234/v1"),
-            "lm_model": params.get("lm_model", ""),
-            "qmin": params.get("qmin", 3),
-            "qmax": params.get("qmax", 8),
-            "q_max_words": params.get("q_max_words", 12),
-            "seq_ans": params.get("seq_ans", ""),
-            "seq_faq": params.get("seq_faq", ""),
-            "db_schema": params.get("db_schema", "UNI_REPOS"),
-            "db_table_answers": params.get("db_table_answers", "CHATBOT_ANSWERS"),
-            "db_table_questions": params.get("db_table_questions", "USER_MANUAL_FAQ"),
-        }
-
         response = requests.post(
-            f"{API_BASE_URL}/compile", files=files, data=form_data, timeout=3600
+            f"{API_BASE_URL}/compile",
+            files=files,
+            data=params,
+            timeout=3600,
         )
         response.raise_for_status()
         return response.json()
-
     except requests.exceptions.Timeout:
-        st.error("Request timeout - the compilation took too long (exceeded 1 hour)")
-        return None
-    except requests.exceptions.RequestException as e:
-        st.error(f"Compilation failed: {str(e)}")
-        if hasattr(e.response, "text"):
-            st.error(f"Details: {e.response.text}")
-        return None
+        st.error("Request timed out after one hour")
+    except requests.exceptions.RequestException as exc:
+        st.error(f"Compilation failed: {exc}")
+        if exc.response is not None:
+            st.error(f"Details: {exc.response.text}")
+    return None
 
 
 def main():
-    """
-    Main Streamlit application function.
-    """
-    st.set_page_config(page_title="FAQ Document Compiler", page_icon="�", layout="wide")
-
+    st.set_page_config(
+        page_title="FAQ Document Compiler", page_icon="📄", layout="wide"
+    )
     st.title("FAQ Document Compilation System")
     st.markdown("---")
 
     try:
         health_response = requests.get(f"{API_BASE_URL}/health", timeout=30)
-        if health_response.status_code == 200:
-            st.success("API is connected and healthy")
-        else:
-            st.error("API is not responding properly")
+        if health_response.status_code != 200:
+            st.error("API or database lookup service is not healthy")
             return
+        st.success("API is connected and healthy")
     except requests.exceptions.Timeout:
-        st.error(
-            f"API health check timed out after 5 seconds. Is the API running at {API_BASE_URL}?"
-        )
-        st.info("Please start the API server before using this interface.")
+        st.error(f"API health check timed out. Is the API running at {API_BASE_URL}?")
         return
     except requests.exceptions.ConnectionError:
-        st.error(f"Cannot connect to API at {API_BASE_URL}. Is the API server running?")
-        st.info("Please start the API server before using this interface.")
+        st.error(f"Cannot connect to API at {API_BASE_URL}")
         return
-    except requests.exceptions.RequestException as e:
-        st.error(f"API health check failed: {str(e)}")
+    except requests.exceptions.RequestException as exc:
+        st.error(f"API health check failed: {exc}")
         return
 
     col1, col2 = st.columns([1, 1])
-
     with col1:
-        st.subheader("Console Configuration")
-
+        st.subheader("Document Metadata")
         consoles = load_console_options()
         if not consoles:
-            st.error(
-                "No console options available. Please check the database connection."
-            )
+            st.error("No console options are available")
             return
-
         console_options = {
-            f"{c['id']} - {c.get('desc_eng', 'N/A')}": c["id"] for c in consoles
+            f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
+            for item in consoles
         }
-
-        selected_console_label = st.selectbox(
-            "Select Console",
-            options=list(console_options.keys()),
-            help="Choose the console for this FAQ document",
-        )
-        console_id = console_options[selected_console_label]
+        console_label = st.selectbox("Console", list(console_options))
+        console_id = console_options[console_label]
 
         subconsoles = load_subconsole_options(console_id)
-
-        if subconsoles:
-            subconsole_options = {
-                f"{sc['id']} - {sc.get('desc_eng', 'N/A')}": sc["id"]
-                for sc in subconsoles
-            }
-
-            if len(subconsoles) == 1:
-                sub_console_id = subconsoles[0]["id"]
-                st.info(
-                    f"Auto-selected sub-console: {subconsoles[0]['id']} - {subconsoles[0].get('desc_eng', 'N/A')}"
-                )
-            else:
-                selected_subconsole_label = st.selectbox(
-                    "Select Sub-Console",
-                    options=list(subconsole_options.keys()),
-                    help="Choose the sub-console for this FAQ document",
-                )
-                sub_console_id = subconsole_options[selected_subconsole_label]
-        else:
+        if len(subconsoles) == 1:
+            sub_console_id = subconsoles[0]["id"]
             st.info(
-                "No sub-consoles available for this console - proceeding without sub-console"
+                f"Sub-console: {sub_console_id} - "
+                f"{subconsoles[0].get('desc_eng', 'N/A')}"
             )
+        elif subconsoles:
+            subconsole_options = {
+                f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
+                for item in subconsoles
+            }
+            subconsole_label = st.selectbox("Sub-console", list(subconsole_options))
+            sub_console_id = subconsole_options[subconsole_label]
+        else:
+            st.info("No sub-consoles are available for this console")
             sub_console_id = 0
 
-        st.markdown("---")
-
-        country = st.number_input(
-            "Country Code",
-            min_value=0,
-            value=400,
-            step=1,
-            help="Enter the country code",
+        country = st.number_input("Country Code", min_value=0, value=400, step=1)
+        inst = st.number_input("Institution Code", min_value=0, value=1, step=1)
+        language = st.selectbox(
+            "Document Language", ["-- Select Language --", "English", "Arabic"]
         )
-
-        inst = st.number_input(
-            "Institution Code",
-            min_value=0,
-            value=1,
-            step=1,
-            help="Enter the institution code",
-        )
-
-        answers_to = st.selectbox(
-            "Document Language",
-            options=["-- Select Language --", "English", "Arabic"],
-            index=0,
-            help="Select the language of the FAQ document (required)",
-        )
-
-        if answers_to == "Arabic":
-            lang = 1
-            answers_to_code = "AR"
-        elif answers_to == "English":
-            lang = 2
-            answers_to_code = "OTH"
+        if language == "Arabic":
+            lang, answers_to = 1, "AR"
+        elif language == "English":
+            lang, answers_to = 2, "OTH"
         else:
-            lang = None
-            answers_to_code = None
-
-        bank_map = st.text_input(
-            "Bank Map Code", value="", help="Optional: Enter the bank mapping code"
-        )
-
-        st.markdown("---")
-        st.subheader("Database Configuration")
-        
-        target_system = st.selectbox(
-            "Target System",
-            options=["Standard (UNI_REPOS)", "BI_DWH"],
-            index=0,
-            help="Select the database schema and table mapping for your team"
-        )
-
-        if target_system == "BI_DWH":
-            db_schema = "BI_DWH"
-            db_table_answers = "PIO_CHATBOT_ANSWERS"
-            db_table_questions = "PIO_CHATBOT_QUESTIONS"
-            st.info("Using BI_DWH mapping: Schema: BI_DWH, Answers: PIO_CHATBOT_ANSWERS, Questions: PIO_CHATBOT_QUESTIONS")
-        else:
-            db_schema = "UNI_REPOS"
-            db_table_answers = "CHATBOT_ANSWERS"
-            db_table_questions = "USER_MANUAL_FAQ"
-            st.info("Using Standard mapping: Schema: UNI_REPOS, Answers: CHATBOT_ANSWERS, Questions: USER_MANUAL_FAQ")
+            lang, answers_to = None, None
+        bank_map = st.text_input("Bank Map Code", value="")
 
     with col2:
         st.subheader("Question Generation Settings")
-
-        st.info("Questions will be automatically generated using AI")
-
+        gen_questions = st.checkbox("Generate alternative questions with AI", value=True)
         col_q1, col_q2 = st.columns(2)
         with col_q1:
             qmin = st.number_input(
-                "Min Questions per Section",
-                min_value=1,
-                value=3,
-                step=1,
-                help="Minimum questions to generate per section",
+                "Min Questions per Section", min_value=1, value=3, step=1
             )
-
         with col_q2:
             qmax = st.number_input(
-                "Max Questions per Section",
-                min_value=1,
-                value=8,
-                step=1,
-                help="Maximum questions to generate per section",
+                "Max Questions per Section", min_value=1, value=8, step=1
             )
-
         q_max_words = st.number_input(
-            "Max Words per Question",
-            min_value=1,
-            value=12,
-            step=1,
-            help="Maximum words allowed per question",
+            "Max Words per Question", min_value=1, value=12, step=1
         )
-
-        lm_base = "http://localhost:1234/v1"
-        lm_model = "qwen/qwen3-8b"
-        seq_ans = "CHATBOT_ANSWERS_SEQ"
-        seq_faq = "USER_MANUAL_FAQ_SEQ"
+        lm_base = st.text_input("Model API URL", value="http://localhost:1234/v1")
+        lm_model = st.text_input("Model", value="qwen/qwen3-8b")
 
     st.markdown("---")
-    st.subheader("Document Upload")
-
-    uploaded_file = st.file_uploader(
-        "Choose a DOCX file",
-        type=["docx"],
-        help="Upload the FAQ document in DOCX format",
-    )
-
+    uploaded_file = st.file_uploader("Choose a DOCX file", type=["docx"])
     if uploaded_file is not None:
-        st.info(f"File selected: {uploaded_file.name}")
-        st.write(f"File size: {uploaded_file.size / 1024:.2f} KB")
-
-    st.markdown("---")
+        st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
 
     if st.button("Compile Document", type="primary", use_container_width=True):
-        if not uploaded_file:
+        if uploaded_file is None:
             st.error("Please upload a DOCX file first")
             return
-
-        if answers_to == "-- Select Language --":
-            st.error("Please select a document language (English or Arabic)")
+        if language == "-- Select Language --":
+            st.error("Please select a document language")
+            return
+        if qmin > qmax:
+            st.error("Minimum questions cannot exceed maximum questions")
             return
 
         params = {
@@ -329,33 +168,32 @@ def main():
             "country": country,
             "inst": inst,
             "lang": lang,
-            "answers_to": answers_to_code,
+            "answers_to": answers_to,
             "bank_map": bank_map,
-            "gen_questions": True,
+            "gen_questions": gen_questions,
             "lm_base": lm_base,
             "lm_model": lm_model,
             "qmin": qmin,
             "qmax": qmax,
             "q_max_words": q_max_words,
-            "seq_ans": seq_ans,
-            "seq_faq": seq_faq,
-            "db_schema": db_schema,
-            "db_table_answers": db_table_answers,
-            "db_table_questions": db_table_questions,
         }
-
-        with st.spinner("Processing document... This may take several minutes."):
+        with st.spinner("Processing document. This may take several minutes."):
             result = compile_document(uploaded_file, params)
 
         if result:
+            job_id = result.get("job_id", "Unknown")
+            publication_status = result.get("publication_status", "pending")
             st.success("Document compiled successfully")
-
-            with st.expander("View Compilation Details", expanded=True):
-                st.json(result)
-
-            if "output" in result:
-                with st.expander("View System Output"):
-                    st.code(result["output"], language="text")
+            st.subheader(f"Job ID: {job_id}")
+            if publication_status == "published" and result.get("portal_url"):
+                st.success("Publication status: Published")
+                st.markdown(f"[Open published results]({result['portal_url']})")
+            else:
+                st.warning("Publication status: Pending")
+                st.info(
+                    "The result is safely queued on the API server and will be retried "
+                    "when the results service is available."
+                )
 
 
 if __name__ == "__main__":

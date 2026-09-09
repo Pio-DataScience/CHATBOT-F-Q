@@ -4,6 +4,8 @@ output_ar/
 .docx*
 logs/
 doc/
-.env/
+.env
 
 __pycache__/
+.pytest_cache/
+results_data/

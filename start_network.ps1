@@ -51,22 +51,30 @@ Write-Host "  ===================" -ForegroundColor White
 Write-Host "  API:      http://${serverIP}:8000" -ForegroundColor Green
 Write-Host "  API Docs: http://${serverIP}:8000/docs" -ForegroundColor Green
 Write-Host "  GUI:      http://${serverIP}:8501" -ForegroundColor Green
+Write-Host "  Results:  http://${serverIP}:8100/results" -ForegroundColor Green
 Write-Host "============================================" -ForegroundColor Cyan
 Write-Host "`nShare the GUI URL with your team!" -ForegroundColor Yellow
 Write-Host "They can access it from: http://${serverIP}:8501`n" -ForegroundColor Yellow
 
 # Set API URL for GUI
 $env:API_BASE_URL = "http://${serverIP}:8000"
+$env:RESULTS_SERVICE_URL = "http://localhost:8100"
+$env:RESULTS_PUBLIC_URL = "http://${serverIP}:8100"
 Write-Host "API_BASE_URL set to: $env:API_BASE_URL" -ForegroundColor Cyan
 
 # Check firewall (informational only - requires admin)
 Write-Host "`nFirewall Configuration:" -ForegroundColor Yellow
-Write-Host "Make sure you have created firewall rules for ports 8000 and 8501" -ForegroundColor Cyan
+Write-Host "Make sure you have created firewall rules for ports 8000, 8100, and 8501" -ForegroundColor Cyan
 Write-Host "If you haven't already, run as Administrator:" -ForegroundColor Gray
 Write-Host "  New-NetFirewallRule -DisplayName 'FAQ API Port 8000' -Direction Inbound -LocalPort 8000 -Protocol TCP -Action Allow" -ForegroundColor DarkGray
 Write-Host "  New-NetFirewallRule -DisplayName 'FAQ GUI Port 8501' -Direction Inbound -LocalPort 8501 -Protocol TCP -Action Allow" -ForegroundColor DarkGray
+Write-Host "  New-NetFirewallRule -DisplayName 'FAQ Results Port 8100' -Direction Inbound -LocalPort 8100 -Protocol TCP -Action Allow" -ForegroundColor DarkGray
 
 Write-Host "`n" + "=" * 60
+
+# Start results service in background
+Write-Host "`nStarting results service in background..." -ForegroundColor Yellow
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$PWD'; .\.venv\Scripts\Activate.ps1; Write-Host 'Results Service Running' -ForegroundColor Green; python -m results_service"
 
 # Start API in background
 Write-Host "`nStarting API server in background..." -ForegroundColor Yellow
@@ -86,6 +94,9 @@ try {
     Write-Host "WARNING: Could not verify API status" -ForegroundColor Yellow
 }
 
+# Open the GUI in the browser before starting the blocking Streamlit process
+Start-Process "http://${serverIP}:8501"
+
 # Start Streamlit GUI with network access
 Write-Host "`nStarting Streamlit GUI..." -ForegroundColor Yellow
 Write-Host "This window will show Streamlit logs" -ForegroundColor Cyan
@@ -94,7 +105,3 @@ Write-Host "Note: Browser may open to 0.0.0.0 - ignore it and use the URL above!
 
 # Disable Streamlit's auto-browser and use correct address
 streamlit run interface_gui.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
-
-# Open browser with correct IP after a delay
-Start-Sleep -Seconds 3
-Start-Process "http://${serverIP}:8501"

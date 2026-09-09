@@ -13,6 +13,9 @@ if exist ".venv\Scripts\activate.bat" (
     exit /b 1
 )
 
+echo Starting results service in background...
+start "FAQ Results Service" cmd /k ".venv\Scripts\activate.bat && python -m results_service"
+
 echo Starting API server in background...
 start "FAQ API Server" cmd /k ".venv\Scripts\activate.bat && python interface_api.py"
 
@@ -25,9 +28,10 @@ echo ============================================
 echo   API: http://localhost:8000
 echo   API Docs: http://localhost:8000/docs
 echo   GUI: http://localhost:8501
+echo   Results: http://localhost:8100/results
 echo ============================================
 echo.
-echo Close both windows to stop the services
+echo Close all three windows to stop the services
 echo.
 
 call .venv\Scripts\activate.bat
