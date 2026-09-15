@@ -169,6 +169,7 @@ async def compile_document(
     sub_console_id: int = Form(...),
     lang: int = Form(...),
     answers_to: str = Form(...),
+    image_mode: str = Form(default="assets"),
     gen_questions: bool = Form(default=False),
     lm_base: str = Form(default="http://localhost:1234/v1"),
     lm_model: str = Form(default=""),
@@ -203,6 +204,10 @@ async def compile_document(
             raise HTTPException(status_code=400, detail="qmin must not exceed qmax")
         if answers_to not in {"AR", "OTH"}:
             raise HTTPException(status_code=400, detail="answers_to must be AR or OTH")
+        if image_mode not in {"assets", "base64"}:
+            raise HTTPException(
+                status_code=400, detail="image_mode must be assets or base64"
+            )
 
         job_id = uuid.uuid4().hex
         temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
@@ -245,6 +250,8 @@ async def compile_document(
             str(sub_console_id),
             "--answers-to",
             answers_to,
+            "--image-mode",
+            image_mode,
             "--lm-base",
             lm_base,
             "--lm-model",
@@ -313,6 +320,7 @@ async def compile_document(
             "message": message,
             "job_id": job_id,
             "publication_status": publication_status,
+            "image_mode": image_mode,
         }
         if publication_status == "published":
             response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"
@@ -351,6 +359,7 @@ async def health_check():
                 get_consoles(product["id"])
         return {"status": "healthy", "compiler": "ready"}
     except (ProductConfigError, ProductDataSourceError) as exc:
+        logger.exception("Compiler health check failed")
         return JSONResponse(
             status_code=503,
             content={

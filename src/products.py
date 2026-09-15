@@ -286,7 +286,7 @@ def _consoles_for_product(product: dict[str, Any]) -> list[dict[str, Any]]:
         consoles = fetch_oracle_consoles(source)
     except ProductOptionsError as exc:
         raise ProductDataSourceError(
-            f"{product['id']} console options are unavailable"
+            f"{product['id']} console options are unavailable: {exc}"
         ) from exc
     if not consoles:
         raise ProductDataSourceError(
@@ -305,7 +305,7 @@ def _subconsoles_for_product(
         return fetch_oracle_subconsoles(source, console_id)
     except ProductOptionsError as exc:
         raise ProductDataSourceError(
-            f"{product['id']} sub-console options are unavailable"
+            f"{product['id']} sub-console options are unavailable: {exc}"
         ) from exc
 
 

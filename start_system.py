@@ -68,6 +68,16 @@ def _check_dependencies() -> None:
         )
 
 
+def _check_oracle_settings() -> None:
+    missing = [
+        name for name in ("DB_DSN", "DB_USER", "DB_PASS") if not os.getenv(name)
+    ]
+    if missing:
+        raise RuntimeError(
+            "Missing Oracle settings in .env: " + ", ".join(missing)
+        )
+
+
 def _check_ports(bind_host: str, ports: dict[str, int]) -> None:
     if len(set(ports.values())) != len(ports):
         raise RuntimeError("API, results, and Streamlit ports must be different")
@@ -199,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _check_dependencies()
+        _check_oracle_settings()
         _check_ports(bind_host, ports)
     except RuntimeError as exc:
         print(f"Cannot start: {exc}", file=sys.stderr)

@@ -9,7 +9,7 @@ Streamlit GUI :8501
     -> Compiler API :8000
         -> BANKBI console lookups in Oracle BI_DWH
         -> DOCX conversion and optional LM Studio generation :1234
-        -> database-shaped complete JSON, deduplicated assets, source DOCX
+        -> database-shaped complete JSON, selected image representation, source DOCX
         -> authenticated publication
     -> Results service and portal :8100
 ```
@@ -28,6 +28,8 @@ Copy-Item .env.template .env
 ```
 
 Update `.env` with the read-only Oracle credentials, LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
+
+The `.env` file is intentionally excluded from Git. When moving the system to another machine, create or transfer that machine's `.env` separately; copying or cloning only tracked repository files will not include it.
 
 ## First-Time Setup
 
@@ -145,12 +147,14 @@ Each job is immutable and has this layout:
   manifest.json
   source/original.docx
   complete/result.json
-  assets/<sha256>.<extension>
+  assets/<sha256>.<extension>  # present only in Assets mode when images exist
 ```
 
 `complete/result.json` is the canonical ordered result. Its root contains only `recordset`; each answer follows the `UNI_REPOS.CHATBOT_ANSWERS` shape and contains its `UNI_REPOS.USER_MANUAL_FAQ` question rows. IDs are sequential within the job. Version 2 packages do not contain section or size shards.
 
-The manifest lists every artifact with its byte size and SHA-256 checksum. Embedded DOCX images are deduplicated into `assets/` and referenced by relative path from answer HTML. Packages remain self-contained and do not permit inline or remote answer images.
+The compilation form offers two image representations. `Assets` is the default: embedded DOCX images are deduplicated into `assets/` by SHA-256 and answer HTML uses relative paths. `Inline Base64` stores normalized `data:image/...;base64,...` sources directly in the populated answer text column and omits asset artifacts. Inline output is self-contained at the JSON-record level, but repeated images are not deduplicated and the result can be substantially larger. Remote image URLs are invalid in both modes.
+
+The selected representation is recorded in `manifest.metadata.image_mode` as `assets` or `base64`. Version 2 manifests produced before this field was introduced remain valid and are interpreted as `assets`.
 
 See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 
@@ -167,8 +171,10 @@ See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 The converter can generate a local job package without the web interface:
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --product BANKBI --lang 2 --console 2002 --sub-console 32 --answers-to OTH --gen-questions --lm-model qwen/qwen3-8b
+.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --product BANKBI --lang 2 --console 2002 --sub-console 32 --answers-to OTH --image-mode assets --gen-questions --lm-model qwen/qwen3-8b
 ```
+
+Use `--image-mode base64` when the consumer needs images embedded directly in each answer record.
 
 Omit `--gen-questions` to export headings and answers without generated alternatives.
 
@@ -186,6 +192,7 @@ Back up the complete directory configured by `RESULTS_STORAGE_DIR` while the ser
 
 ## Troubleshooting
 
+- A compiler `/health` response of `503` means product configuration or its Oracle lookup is unavailable; it is not a DOCX parser error. Check the JSON response with `Invoke-RestMethod http://127.0.0.1:8000/health` and review `logs/api_<date>.log` for the underlying safe error.
 - A result marked **Pending** is safely stored under `output/spool/`. Confirm the results service is reachable and `RESULTS_PUBLISH_TOKEN` is correct, then run another compilation to trigger retries.
 - Pending bundles can also be retried directly with `.\.venv\Scripts\python.exe retry_results.py`.
 - If portal login is unavailable, create or list accounts with `python -m results_service.cli`.

@@ -74,7 +74,7 @@ def _validate_job_id(job_id: str) -> None:
         raise ValueError(f"invalid job_id: {job_id!r}")
 
 
-def _data_uri_image(src: str) -> tuple[str, bytes] | None:
+def _data_uri_image(src: str) -> tuple[str, str, bytes] | None:
     if not src.lower().startswith("data:image/"):
         return None
 
@@ -95,13 +95,14 @@ def _data_uri_image(src: str) -> tuple[str, bytes] | None:
         data = base64.b64decode(compact_payload, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("invalid base64 image data URI") from exc
-    return extension, data
+    return media_type, extension, data
 
 
 def _extract_answer_html(
     fragment_html: str,
     assets: dict[str, bytes],
     asset_names_by_hash: dict[str, str],
+    image_mode: str,
 ) -> str:
     soup = BeautifulSoup(fragment_html, "html.parser")
     answer = soup.select_one("div.faq-a")
@@ -115,14 +116,18 @@ def _extract_answer_html(
         if decoded is None:
             raise ValueError("answer images must use embedded base64 data URIs")
 
-        extension, data = decoded
-        digest = _sha256(data)
-        filename = asset_names_by_hash.get(digest)
-        if filename is None:
-            filename = f"{digest}.{extension}"
-            asset_names_by_hash[digest] = filename
-            assets[filename] = data
-        image["src"] = f"assets/{filename}"
+        media_type, extension, data = decoded
+        if image_mode == "base64":
+            encoded = base64.b64encode(data).decode("ascii")
+            image["src"] = f"data:{media_type};base64,{encoded}"
+        else:
+            digest = _sha256(data)
+            filename = asset_names_by_hash.get(digest)
+            if filename is None:
+                filename = f"{digest}.{extension}"
+                asset_names_by_hash[digest] = filename
+                assets[filename] = data
+            image["src"] = f"assets/{filename}"
 
     return str(root)
 
@@ -147,6 +152,9 @@ def _validate_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     _require_integer(metadata["lang"], "metadata field 'lang'")
     if metadata["answers_to"] not in {"AR", "OTH"}:
         raise ValueError("metadata field 'answers_to' must be AR or OTH")
+    image_mode = metadata.get("image_mode", "assets")
+    if image_mode not in {"assets", "base64"}:
+        raise ValueError("metadata field 'image_mode' must be assets or base64")
 
     scalar_types = (str, int, float, bool, type(None))
     for key, value in metadata.items():
@@ -158,7 +166,9 @@ def _validate_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"metadata field {key!r} must be finite")
 
     # Isolate the export from later caller mutation and enforce JSON encoding.
-    return json.loads(_json_bytes(metadata).decode("utf-8"))
+    metadata_copy = json.loads(_json_bytes(metadata).decode("utf-8"))
+    metadata_copy.setdefault("image_mode", "assets")
+    return metadata_copy
 
 
 def _validate_item(item: dict[str, Any], order: int) -> None:
@@ -344,7 +354,10 @@ def export_job(
             next_question_id += 1
 
         answer_html = _extract_answer_html(
-            item["fragment_html"], assets, asset_names_by_hash
+            item["fragment_html"],
+            assets,
+            asset_names_by_hash,
+            metadata_copy["image_mode"],
         )
         answers_to_ar = metadata_copy["answers_to"] == "AR"
         recordset.append(

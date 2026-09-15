@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -36,6 +37,10 @@ from .security import (
 
 
 LOGIN_CSRF_COOKIE = "results_login_csrf"
+_BASE64_IMAGE_RE = re.compile(
+    r"(data:image/[a-z0-9.+-]+(?:;[^,]*)?;base64,)[a-z0-9+/=\s]+",
+    re.IGNORECASE,
+)
 
 
 def _client_ip(request: Request) -> str | None:
@@ -212,6 +217,10 @@ def _plain_html(value: str) -> str:
     parser.feed(value)
     parser.close()
     return " ".join(" ".join(parser.parts).split())
+
+
+def _redact_base64_images(value: str) -> str:
+    return _BASE64_IMAGE_RE.sub(r"\1[data omitted]", value)
 
 
 def _section_id(section: Any, index: int) -> str:
@@ -536,7 +545,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 answer_cards.append(
                     f"<section class='card'><h3>Answer {answer['ID']}</h3>"
                     f"<h4>Plain text</h4><p>{html.escape(_plain_html(answer_html))}</p>"
-                    f"<h4>HTML source</h4><pre>{html.escape(answer_html)}</pre>"
+                    f"<h4>HTML source</h4><pre>{html.escape(_redact_base64_images(answer_html))}</pre>"
                     f"<h4>Questions</h4><ol>{questions}</ol></section>"
                 )
             result_heading = "Answers"

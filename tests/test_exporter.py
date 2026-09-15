@@ -186,7 +186,9 @@ class ExporterTests(unittest.TestCase):
         self.assertEqual(manifest["status"], "available")
         self.assertEqual(manifest["id_scope"], "job")
         self.assertEqual(manifest["product"], "BANKBI")
-        self.assertEqual(manifest["metadata"], self.metadata)
+        self.assertEqual(
+            manifest["metadata"], self.metadata | {"image_mode": "assets"}
+        )
         self.assertEqual(manifest["created_at"], answers[0]["CREATED_AT"])
         self.assertEqual(
             manifest["source"],
@@ -222,6 +224,40 @@ class ExporterTests(unittest.TestCase):
             self.assertEqual(set(archive.namelist()), expected_names)
             self.assertEqual(
                 archive.read("job-001/source/original.docx"), self.source_bytes
+            )
+
+    def test_inline_base64_mode_keeps_images_in_json_and_omits_assets(self):
+        image_bytes = b"\x89PNG\r\n\x1a\ninline-image"
+        image_uri = "data:image/png;base64," + base64.b64encode(image_bytes).decode()
+        item = self.item(answer=f'<p>Inline</p><img src="{image_uri}">')
+        job_dir = self.root / "inline-base64"
+
+        result = export_job(
+            job_dir,
+            self.source,
+            [item],
+            [self.row(item)],
+            self.metadata | {"image_mode": "base64"},
+            "inline-base64",
+        )
+
+        answer_html = result["recordset"][0]["ANSWER_TEXT_OTH"]
+        encoded = answer_html.split("data:image/png;base64,", 1)[1].split('"', 1)[0]
+        self.assertEqual(base64.b64decode(encoded), image_bytes)
+        self.assertFalse((job_dir / "assets").exists())
+        manifest = json.loads((job_dir / "manifest.json").read_text("utf-8"))
+        self.assertEqual(manifest["metadata"]["image_mode"], "base64")
+        self.assertEqual(manifest["counts"]["assets"], 0)
+        self.assertEqual(manifest["counts"]["artifacts"], 2)
+        self.assertEqual(
+            [artifact["type"] for artifact in manifest["artifacts"]],
+            ["source", "complete"],
+        )
+
+        bundle = create_job_bundle(job_dir)
+        with zipfile.ZipFile(bundle) as archive:
+            self.assertFalse(
+                any(name.startswith("inline-base64/assets/") for name in archive.namelist())
             )
 
     def test_ar_answer_column_and_bpm_product(self):
@@ -280,6 +316,7 @@ class ExporterTests(unittest.TestCase):
         invalid_metadata = [
             self.metadata | {"product": "OTHER"},
             self.metadata | {"answers_to": "EN"},
+            self.metadata | {"image_mode": "other"},
             self.metadata | {"console": "10"},
             self.metadata | {"process": {"nested": True}},
         ]

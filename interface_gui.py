@@ -175,6 +175,19 @@ def main():
             lang, answers_to = None, None
 
     with col2:
+        st.subheader("Image Output")
+        image_mode_label = st.selectbox(
+            "Image format in result package",
+            ["Asset files (recommended)", "Inline Base64"],
+        )
+        image_mode = (
+            "base64" if image_mode_label == "Inline Base64" else "assets"
+        )
+        st.caption(
+            "Asset files keep JSON smaller. Inline Base64 embeds every image "
+            "inside the answer HTML."
+        )
+
         st.subheader("Question Generation Settings")
         gen_questions = st.checkbox("Generate alternative questions with AI", value=True)
         col_q1, col_q2 = st.columns(2)
@@ -219,6 +232,7 @@ def main():
             "sub_console_id": sub_console_id,
             "lang": lang,
             "answers_to": answers_to,
+            "image_mode": image_mode,
             "gen_questions": gen_questions,
             "lm_base": lm_base,
             "lm_model": lm_model,

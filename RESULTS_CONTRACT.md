@@ -19,10 +19,10 @@ Each ZIP contains exactly one top-level job directory:
   manifest.json
   source/original.docx
   complete/result.json
-  assets/<sha256>.<extension>
+  assets/<sha256>.<extension>  # Assets mode only
 ```
 
-The `assets/` directory is omitted when the document has no images. Version 2 has no section or size shards. Every file except `manifest.json` is declared as an artifact.
+The `assets/` directory is omitted in Base64 mode and in Assets mode when the document has no images. Version 2 has no section or size shards. Every file except `manifest.json` is declared as an artifact.
 
 ## Complete Result
 
@@ -73,7 +73,10 @@ Contract guarantees:
 - `ANSWER_TEXT_AR` is populated only when `metadata.answers_to` is `AR`; otherwise `ANSWER_TEXT_OTH` is populated.
 - Every answer has at least its source heading as a question. Generated alternatives follow it in source order.
 - `QUESTION_TEXT` is at most 1000 characters.
-- Answer image sources are declared relative assets such as `assets/<sha256>.png`. Inline data and remote image URLs are not valid in v2 packages.
+- `metadata.image_mode="assets"` requires answer image sources to be declared relative assets such as `assets/<sha256>.png`.
+- `metadata.image_mode="base64"` requires answer image sources to be valid `data:image/<type>;base64,...` values and prohibits asset artifacts.
+- Remote image URLs are invalid in both image modes.
+- Manifests without `metadata.image_mode` are interpreted as `assets` for compatibility with earlier v2 packages.
 
 Supported product values are `BANKBI` and `BPM`. Both products are enabled and validate their console relationships against their configured Oracle tables before compilation.
 
@@ -105,12 +108,14 @@ When a BPM console has no `PIO_SUB_CONSOLE` rows, the selected and exported `SUB
 - `id_scope`: `"job"`
 - `created_at`: UTC ISO-8601 timestamp ending in `Z`
 - `product`: `BANKBI` or `BPM`
-- `metadata`: product, console, subconsole, language, answer target, and scalar processing metadata
+- `metadata`: product, console, subconsole, language, answer target, `image_mode`, and scalar processing metadata
 - `source`: original filename, byte size, and SHA-256
 - `counts`: answers, questions, assets, and artifacts
 - `artifacts`: exactly one source artifact, one complete artifact, and zero or more asset artifacts
 
 The results service validates the ZIP layout, file inventory, dimensions, IDs, joins, counts, sizes, checksums, timestamps, answer columns, and asset references before making a job available.
+
+`metadata.image_mode` is either `assets` or `base64`. In Base64 mode, `counts.assets` is `0`, no artifact has type `asset`, and the canonical `complete/result.json` retains the complete Base64 image data. Portal HTML-source previews redact the payload for display only; downloads and authenticated API responses are unchanged.
 
 ## Machine API
 
@@ -143,6 +148,8 @@ GET /api/v2/jobs/{job_id}/recordset
 GET /api/v2/jobs/{job_id}/answers/{answer_id}
 GET /api/v2/jobs/{job_id}/assets/{sha256}.{extension}
 ```
+
+The asset endpoint applies only to jobs whose image mode produced asset artifacts.
 
 Legacy version 1 section endpoints remain available only for v1 jobs:
 

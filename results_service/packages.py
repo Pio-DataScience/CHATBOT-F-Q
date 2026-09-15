@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -25,6 +27,18 @@ JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 V2_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 V2_ASSET_PATH_RE = re.compile(r"^assets/[0-9a-f]{64}\.(?:avif|bmp|gif|ico|jpg|png|svg|tiff|webp)$")
+V2_IMAGE_MEDIA_TYPES = {
+    "image/avif",
+    "image/bmp",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/svg+xml",
+    "image/tiff",
+    "image/vnd.microsoft.icon",
+    "image/webp",
+    "image/x-icon",
+}
 COMPLETE_TYPES = {"complete", "complete_json", "complete-json", "results", "results_json"}
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
@@ -288,7 +302,34 @@ def _validate_dimensions(row: dict[str, Any], metadata: dict[str, Any], product:
             raise PackageError("dimension_mismatch", f"{label}.{field} does not match the manifest")
 
 
-def _validate_image_sources(answer_html: str, declared_assets: set[str], label: str) -> None:
+def _validate_base64_image_source(source: str, label: str) -> None:
+    header, separator, payload = source.partition(",")
+    if not separator:
+        raise PackageError("invalid_base64_image", f"{label} has no Base64 payload")
+    header_parts = [part.strip() for part in header[5:].split(";")]
+    media_type = header_parts[0].lower()
+    if media_type not in V2_IMAGE_MEDIA_TYPES:
+        raise PackageError(
+            "invalid_base64_image", f"{label} uses an unsupported image media type"
+        )
+    if "base64" not in {part.lower() for part in header_parts[1:]}:
+        raise PackageError(
+            "invalid_base64_image", f"{label} must use Base64 encoding"
+        )
+    try:
+        base64.b64decode(re.sub(r"\s+", "", payload), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise PackageError(
+            "invalid_base64_image", f"{label} contains invalid Base64 data"
+        ) from exc
+
+
+def _validate_image_sources(
+    answer_html: str,
+    declared_assets: set[str],
+    image_mode: str,
+    label: str,
+) -> None:
     parser = _ImageSourceParser()
     try:
         parser.feed(answer_html)
@@ -296,6 +337,14 @@ def _validate_image_sources(answer_html: str, declared_assets: set[str], label: 
     except Exception as exc:
         raise PackageError("invalid_recordset", f"{label} contains invalid HTML") from exc
     for source in parser.sources:
+        if image_mode == "base64":
+            if not source.lower().startswith("data:image/"):
+                raise PackageError(
+                    "invalid_base64_image",
+                    f"{label} images must use inline Base64 data URIs",
+                )
+            _validate_base64_image_source(source, label)
+            continue
         parsed = urlsplit(source)
         if (
             parsed.scheme
@@ -324,6 +373,7 @@ def _validate_v2_recordset(
     metadata = manifest["metadata"]
     product = manifest["product"]
     answers_to = metadata["answers_to"]
+    image_mode = metadata.get("image_mode", "assets")
     answer_ids: list[int] = []
     question_ids: list[int] = []
     question_count = 0
@@ -338,7 +388,9 @@ def _validate_v2_recordset(
         empty = "ANSWER_TEXT_OTH" if answers_to == "AR" else "ANSWER_TEXT_AR"
         if not isinstance(answer[populated], str) or answer[empty] is not None:
             raise PackageError("invalid_recordset", f"{label} answer text fields do not match metadata.answers_to")
-        _validate_image_sources(answer[populated], declared_assets, f"{label}.{populated}")
+        _validate_image_sources(
+            answer[populated], declared_assets, image_mode, f"{label}.{populated}"
+        )
         if not isinstance(answer["questions"], list) or not answer["questions"]:
             raise PackageError("invalid_recordset", f"{label}.questions must be a non-empty array")
         for question_index, raw_question in enumerate(answer["questions"]):
@@ -397,6 +449,10 @@ def _validate_manifest_v2(manifest: dict[str, Any], root: str, extracted_dir: Pa
             raise PackageError("invalid_manifest", f"metadata.{field} must be an integer")
     if not isinstance(metadata.get("answers_to"), str) or metadata["answers_to"] not in {"AR", "OTH"}:
         raise PackageError("invalid_manifest", "metadata.answers_to must be AR or OTH")
+    if "image_mode" in metadata and metadata["image_mode"] not in {"assets", "base64"}:
+        raise PackageError(
+            "invalid_manifest", "metadata.image_mode must be assets or base64"
+        )
     for field, value in metadata.items():
         if not isinstance(field, str) or not isinstance(value, (str, int, float, bool, type(None))):
             raise PackageError("invalid_manifest", "metadata values must be JSON scalars")
@@ -491,6 +547,10 @@ def _validate_manifest_v2(manifest: dict[str, Any], root: str, extracted_dir: Pa
         raise PackageError("invalid_manifest", "v2 packages require exactly one complete/result.json complete artifact")
     if len(assets) != counts["assets"]:
         raise PackageError("count_mismatch", "counts.assets must match asset artifacts")
+    if metadata.get("image_mode", "assets") == "base64" and assets:
+        raise PackageError(
+            "invalid_manifest", "base64 image mode may not contain asset artifacts"
+        )
     try:
         with (extracted_dir / "complete" / "result.json").open("r", encoding="utf-8") as complete_file:
             document = json.load(complete_file)

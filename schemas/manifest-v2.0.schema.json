@@ -29,7 +29,8 @@
         "console": {"type": "integer"},
         "subconsole": {"type": "integer"},
         "lang": {"type": "integer"},
-        "answers_to": {"enum": ["AR", "OTH"]}
+        "answers_to": {"enum": ["AR", "OTH"]},
+        "image_mode": {"enum": ["assets", "base64"]}
       },
       "additionalProperties": {
         "type": ["string", "number", "boolean", "null"]

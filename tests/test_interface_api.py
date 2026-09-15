@@ -164,6 +164,7 @@ def test_compile_rejects_unknown_and_mismatched_product_selections():
     cases = [
         ({**FORM, "product": "OTHER"}, 404, "unknown product"),
         ({**FORM, "sub_console_id": "3"}, 400, "does not belong"),
+        ({**FORM, "image_mode": "other"}, 400, "image_mode"),
         (
             {
                 **FORM,
@@ -209,9 +210,14 @@ def test_bankbi_options_health_and_compile_fail_closed_when_oracle_is_unavailabl
 
     assert products.status_code == 200
     assert consoles.status_code == 503
-    assert consoles.json()["detail"] == "BANKBI console options are unavailable"
+    assert consoles.json()["detail"] == (
+        "BANKBI console options are unavailable: database unavailable"
+    )
     assert health.status_code == 503
     assert health.json()["status"] == "unhealthy"
+    assert health.json()["error"] == (
+        "BANKBI console options are unavailable: database unavailable"
+    )
     assert compile_response.status_code == 503
     run.assert_not_called()
 
@@ -243,6 +249,7 @@ def test_compile_publishes_and_cleans_local_job(tmp_path, monkeypatch):
     assert command[command.index("--product") + 1] == "BANKBI"
     assert command[command.index("--console") + 1] == "2002"
     assert command[command.index("--sub-console") + 1] == "32"
+    assert command[command.index("--image-mode") + 1] == "assets"
     assert "--country" not in command
     assert "--inst" not in command
     assert "--bank-map" not in command
@@ -268,6 +275,7 @@ def test_compile_accepts_bpm_direct_console_and_zero_subconsole(
         "product": "BPM",
         "console_id": "6",
         "sub_console_id": "0",
+        "image_mode": "base64",
     }
     with (
         patch("interface_api.subprocess.run", side_effect=successful_subprocess),
@@ -280,6 +288,8 @@ def test_compile_accepts_bpm_direct_console_and_zero_subconsole(
     assert command[command.index("--product") + 1] == "BPM"
     assert command[command.index("--console") + 1] == "6"
     assert command[command.index("--sub-console") + 1] == "0"
+    assert command[command.index("--image-mode") + 1] == "base64"
+    assert response.json()["image_mode"] == "base64"
 
 
 def test_compile_without_token_spools_then_cleans_export(tmp_path, monkeypatch):

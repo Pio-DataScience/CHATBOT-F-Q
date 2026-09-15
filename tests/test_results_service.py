@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -68,6 +69,7 @@ def _v2_package(
     *,
     product: str = "BANKBI",
     with_asset: bool = True,
+    image_mode: str | None = None,
     answer_html: str | None = None,
     mutate_document=None,
     mutate_manifest=None,
@@ -76,8 +78,17 @@ def _v2_package(
     asset = b"\x89PNG\r\n\x1a\nv2-image"
     asset_path = f"assets/{_digest(asset)}.png"
     if answer_html is None:
-        answer_html = f'<div><p>Safe &amp; useful</p><img src="{asset_path}"></div>' if with_asset else "<p>Safe answer</p>"
+        if image_mode == "base64":
+            encoded = base64.b64encode(asset).decode("ascii")
+            answer_html = (
+                '<div><p>Safe &amp; useful</p>'
+                f'<img src="data:image/png;base64,{encoded}"></div>'
+            )
+        else:
+            answer_html = f'<div><p>Safe &amp; useful</p><img src="{asset_path}"></div>' if with_asset else "<p>Safe answer</p>"
     metadata = {"product": product, "console": 10, "subconsole": 20, "lang": 2, "answers_to": "OTH"}
+    if image_mode is not None:
+        metadata["image_mode"] = image_mode
     question = {
         "ID": 1, "PRODUCT": product, "COUNTRY_CODE": 0, "INST_CODE": 0,
         "LANG_ID": 2, "CONSOLE_CODE": 10, "SUB_CONSOLE_CODE": 20,
@@ -252,6 +263,7 @@ def test_rejects_malformed_v2_records_counts_and_assets(service):
         ("bad-count", None, lambda manifest: manifest["counts"].__setitem__("questions", 2), True, "count_mismatch"),
         ("bad-asset-count", None, lambda manifest: manifest["counts"].__setitem__("assets", 0), True, "count_mismatch"),
         ("source-records", None, lambda manifest: manifest["artifacts"][0].__setitem__("records", None), True, "invalid_manifest"),
+        ("bad-image-mode", None, lambda manifest: manifest["metadata"].__setitem__("image_mode", "other"), True, "invalid_manifest"),
     ]
     for job_id, mutate_document, mutate_manifest, with_asset, code in cases:
         response = _import(
@@ -277,9 +289,69 @@ def test_rejects_malformed_v2_records_counts_and_assets(service):
         assert response.status_code == 400
         assert response.json()["error"]["code"] in {"undeclared_asset_reference", "unsafe_path", "unsafe_asset_reference"}
 
+    malformed_base64 = _import(
+        client,
+        _v2_package(
+            "bad-base64",
+            with_asset=False,
+            image_mode="base64",
+            answer_html='<img src="data:image/png;base64,not-valid!">',
+        ),
+    )
+    assert malformed_base64.status_code == 400
+    assert malformed_base64.json()["error"]["code"] == "invalid_base64_image"
+
+    remote_base64 = _import(
+        client,
+        _v2_package(
+            "remote-base64",
+            with_asset=False,
+            image_mode="base64",
+            answer_html='<img src="https://example.test/image.png">',
+        ),
+    )
+    assert remote_base64.status_code == 400
+    assert remote_base64.json()["error"]["code"] == "invalid_base64_image"
+
+    base64_with_asset = _import(
+        client,
+        _v2_package("base64-with-asset", image_mode="base64"),
+    )
+    assert base64_with_asset.status_code == 400
+    assert base64_with_asset.json()["error"]["code"] == "invalid_manifest"
+
     with app.state.db.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
     assert not any((storage / "jobs").iterdir())
+
+
+def test_imports_inline_base64_and_redacts_portal_preview(service):
+    client, _app, storage, _ = service
+    package = _v2_package(
+        "inline-base64", with_asset=False, image_mode="base64"
+    )
+
+    assert _import(client, package).status_code == 201
+    manifest = json.loads(
+        (storage / "jobs" / "inline-base64" / "manifest.json").read_text("utf-8")
+    )
+    assert manifest["metadata"]["image_mode"] == "base64"
+    assert manifest["counts"]["assets"] == 0
+    assert not (storage / "jobs" / "inline-base64" / "assets").exists()
+
+    headers = {"Authorization": "Bearer read-secret"}
+    recordset = client.get(
+        "/api/v2/jobs/inline-base64/recordset", headers=headers
+    ).json()["recordset"]
+    source = recordset[0]["ANSWER_TEXT_OTH"]
+    payload = source.split("base64,", 1)[1].split('"', 1)[0]
+    assert base64.b64decode(payload) == b"\x89PNG\r\n\x1a\nv2-image"
+
+    assert _login(client, "admin", "correct horse battery staple").status_code == 303
+    page = client.get("/results/inline-base64")
+    assert page.status_code == 200
+    assert "[data omitted]" in page.text
+    assert payload not in page.text
 
 
 def test_accepts_streamed_multipart_upload(service):

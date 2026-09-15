@@ -55,6 +55,12 @@ def build_parser():
     p.add_argument("--console", type=int, required=True)
     p.add_argument("--sub-console", type=int, required=True)
     p.add_argument("--answers-to", choices=["AR", "OTH"], default="OTH")
+    p.add_argument(
+        "--image-mode",
+        choices=["assets", "base64"],
+        default="assets",
+        help="Store images as package assets or inline Base64 data URIs",
+    )
 
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
     p.add_argument("--jobs-dir", default="output/jobs", help="Export jobs directory")
@@ -163,6 +169,7 @@ def main(argv=None):
         "console": args.console,
         "subconsole": args.sub_console,
         "answers_to": args.answers_to,
+        "image_mode": args.image_mode,
         "processing_mode": args.mode,
         "generate_questions": args.gen_questions,
         "model": args.lm_model,
