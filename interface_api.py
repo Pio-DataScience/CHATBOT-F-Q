@@ -10,12 +10,22 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-import oracledb
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from src.products import (
+    ProductConfigError,
+    ProductDisabledError,
+    ProductNotFoundError,
+    ProductSelectionError,
+    get_product,
+    get_subconsoles,
+    list_products,
+    load_product_config,
+    validate_selection,
+)
 from src.results.publisher import (
     PublicationError,
     publish_bundle,
@@ -49,9 +59,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DB_DSN = os.getenv("DB_DSN", "192.168.30.43:1521/OPENBI2")
-DB_USER = os.getenv("DB_USER", "UNI_REPOS")
-DB_PASS = os.getenv("DB_PASS", "UNI_REPOS")
 RESULTS_SERVICE_URL = os.getenv("RESULTS_SERVICE_URL", "http://localhost:8100").rstrip("/")
 RESULTS_PUBLIC_URL = os.getenv("RESULTS_PUBLIC_URL", RESULTS_SERVICE_URL).rstrip("/")
 RESULTS_PUBLISH_TOKEN = os.getenv("RESULTS_PUBLISH_TOKEN", "")
@@ -59,13 +66,27 @@ MAX_DOCX_BYTES = int(os.getenv("MAX_DOCX_BYTES", str(100 * 1024 * 1024)))
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
-def get_db_connection():
-    """Create and return an Oracle connection for lookup and health endpoints."""
-    try:
-        return oracledb.connect(user=DB_USER, password=DB_PASS, dsn=DB_DSN)
-    except Exception as exc:
-        logger.error("Database connection failed: %s", exc)
-        raise HTTPException(status_code=500, detail="Database connection failed") from exc
+def _raise_product_http_error(exc: Exception) -> None:
+    if isinstance(exc, ProductConfigError):
+        raise HTTPException(
+            status_code=503, detail="Product configuration is unavailable"
+        ) from exc
+    if isinstance(exc, ProductNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ProductDisabledError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if isinstance(exc, ProductSelectionError):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    raise exc
+
+
+def _product_option_state(product: dict) -> dict:
+    return {
+        "id": product["id"],
+        "name": product["name"],
+        "enabled": product["enabled"],
+        "disabled_reason": product["disabled_reason"],
+    }
 
 
 @app.get("/")
@@ -73,89 +94,67 @@ async def root():
     return {
         "message": "FAQ Compilation API",
         "endpoints": {
-            "console_options": "/options/console",
-            "subconsole_options": "/options/subconsole/{console_id}",
+            "product_options": "/options/product",
+            "console_options": "/options/console/{product}",
+            "subconsole_options": "/options/subconsole/{product}/{console_id}",
             "compile_document": "/compile",
         },
     }
 
 
-@app.get("/options/console")
-async def get_console_options():
-    conn = None
+@app.get("/options/product")
+async def get_product_options():
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT ID, DESC_ENG, DESC_NAT
-            FROM UNI_REPOS.PIO_CONSOLE
-            ORDER BY ID
-            """
-        )
-        results = [
-            {"id": row[0], "desc_eng": row[1], "desc_nat": row[2]}
-            for row in cursor
-        ]
-        cursor.close()
-        logger.info("Retrieved %d console options", len(results))
-        return {"consoles": results}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Error fetching console options: %s", exc)
-        raise HTTPException(status_code=500, detail="Error fetching console options") from exc
-    finally:
-        if conn:
-            conn.close()
+        return {"products": list_products()}
+    except ProductConfigError as exc:
+        _raise_product_http_error(exc)
 
 
-@app.get("/options/subconsole/{console_id}")
-async def get_subconsole_options(console_id: int):
-    conn = None
+@app.get("/options/console/{product}")
+async def get_console_options(product: str):
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT ID, DESC_ENG, DESC_NAT
-            FROM UNI_REPOS.PIO_SUB_CONSOLE
-            WHERE CONSOLE_ID = :console_id
-            ORDER BY ID
-            """,
-            {"console_id": console_id},
-        )
-        results = [
-            {"id": row[0], "desc_eng": row[1], "desc_nat": row[2]}
-            for row in cursor
+        product_details = get_product(product)
+        consoles = [
+            {
+                "id": console["id"],
+                "desc_eng": console["desc_eng"],
+                "desc_nat": console["desc_nat"],
+            }
+            for console in product_details["consoles"]
         ]
-        cursor.close()
-        logger.info(
-            "Retrieved %d subconsole options for console %d",
-            len(results),
-            console_id,
-        )
-        return {"subconsoles": results}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Error fetching subconsole options: %s", exc)
-        raise HTTPException(status_code=500, detail="Error fetching subconsole options") from exc
-    finally:
-        if conn:
-            conn.close()
+        return {"product": _product_option_state(product_details), "consoles": consoles}
+    except (ProductConfigError, ProductNotFoundError) as exc:
+        _raise_product_http_error(exc)
+
+
+@app.get("/options/subconsole/{product}/{console_id}")
+async def get_subconsole_options(product: str, console_id: int):
+    try:
+        product_details = get_product(product)
+        if not product_details["enabled"]:
+            return {
+                "product": _product_option_state(product_details),
+                "console_id": console_id,
+                "subconsoles": [],
+            }
+        subconsoles = get_subconsoles(product, console_id)
+        return {
+            "product": _product_option_state(product_details),
+            "console_id": console_id,
+            "subconsoles": subconsoles,
+        }
+    except (ProductConfigError, ProductNotFoundError, ProductSelectionError) as exc:
+        _raise_product_http_error(exc)
 
 
 @app.post("/compile")
 async def compile_document(
     file: UploadFile = File(...),
+    product: str = Form(...),
     console_id: int = Form(...),
     sub_console_id: int = Form(...),
-    country: int = Form(...),
-    inst: int = Form(...),
     lang: int = Form(...),
     answers_to: str = Form(...),
-    bank_map: str = Form(default=""),
     gen_questions: bool = Form(default=False),
     lm_base: str = Form(default="http://localhost:1234/v1"),
     lm_model: str = Form(default=""),
@@ -170,6 +169,16 @@ async def compile_document(
     bundle_path = None
     artifacts_secured = False
     try:
+        try:
+            validate_selection(product, console_id, sub_console_id)
+        except (
+            ProductConfigError,
+            ProductNotFoundError,
+            ProductDisabledError,
+            ProductSelectionError,
+        ) as exc:
+            _raise_product_http_error(exc)
+
         safe_filename = Path((file.filename or "").replace("\\", "/")).name
         if not safe_filename or Path(safe_filename).suffix.lower() != ".docx":
             raise HTTPException(status_code=400, detail="Only DOCX files are supported")
@@ -211,18 +220,14 @@ async def compile_document(
             job_id,
             "--jobs-dir",
             str(jobs_dir),
-            "--country",
-            str(country),
-            "--inst",
-            str(inst),
+            "--product",
+            product,
             "--lang",
             str(lang),
             "--console",
             str(console_id),
             "--sub-console",
             str(sub_console_id),
-            "--bank-map",
-            bank_map,
             "--answers-to",
             answers_to,
             "--lm-base",
@@ -323,21 +328,16 @@ async def compile_document(
 
 @app.get("/health")
 async def health_check():
-    """Verify API and Oracle lookup connectivity."""
+    """Verify that the compiler's static product configuration is usable."""
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM DUAL")
-        cursor.fetchone()
-        cursor.close()
-        conn.close()
-        return {"status": "healthy", "database": "connected"}
-    except Exception as exc:
+        load_product_config()
+        return {"status": "healthy", "compiler": "ready"}
+    except ProductConfigError as exc:
         return JSONResponse(
             status_code=503,
             content={
                 "status": "unhealthy",
-                "database": "disconnected",
+                "compiler": "not ready",
                 "error": str(exc),
             },
         )

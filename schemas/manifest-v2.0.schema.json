@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://internal.example/schemas/faq-manifest-v2.0.schema.json",
+  "title": "FAQ Job Manifest 2.0",
+  "type": "object",
+  "required": [
+    "schema_version", "job_id", "status", "id_scope", "created_at",
+    "product", "metadata", "source", "counts", "artifacts"
+  ],
+  "properties": {
+    "schema_version": {"const": "2.0"},
+    "job_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "status": {"const": "available"},
+    "id_scope": {"const": "job"},
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "product": {"enum": ["BANKBI", "BPM"]},
+    "metadata": {
+      "type": "object",
+      "required": ["product", "console", "subconsole", "lang", "answers_to"],
+      "properties": {
+        "product": {"enum": ["BANKBI", "BPM"]},
+        "console": {"type": "integer"},
+        "subconsole": {"type": "integer"},
+        "lang": {"type": "integer"},
+        "answers_to": {"enum": ["AR", "OTH"]}
+      },
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    },
+    "source": {"$ref": "#/$defs/source"},
+    "counts": {
+      "type": "object",
+      "required": ["answers", "questions", "assets", "artifacts"],
+      "properties": {
+        "answers": {"type": "integer", "minimum": 0},
+        "questions": {"type": "integer", "minimum": 0},
+        "assets": {"type": "integer", "minimum": 0},
+        "artifacts": {"type": "integer", "minimum": 2}
+      },
+      "additionalProperties": false
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 2,
+      "items": {"$ref": "#/$defs/artifact"},
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "properties": {"type": {"const": "source"}},
+            "required": ["type"]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "type": "object",
+            "properties": {"type": {"const": "complete"}},
+            "required": ["type"]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["filename", "sha256", "size_bytes"],
+      "properties": {
+        "filename": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "size_bytes": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "artifact": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "path", "size_bytes", "sha256"],
+          "properties": {
+            "type": {"const": "source"},
+            "path": {"const": "source/original.docx"},
+            "size_bytes": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "path", "size_bytes", "sha256", "records"],
+          "properties": {
+            "type": {"const": "complete"},
+            "path": {"const": "complete/result.json"},
+            "size_bytes": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "records": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "path", "size_bytes", "sha256"],
+          "properties": {
+            "type": {"const": "asset"},
+            "path": {
+              "type": "string",
+              "pattern": "^assets/[0-9a-f]{64}\\.(avif|bmp|gif|ico|jpg|png|svg|tiff|webp)$"
+            },
+            "size_bytes": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

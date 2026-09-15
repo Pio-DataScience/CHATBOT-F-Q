@@ -9,10 +9,23 @@ import streamlit as st
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 
 
-def load_console_options():
-    """Load console options from the API."""
+def load_product_options():
+    """Load product options from the API."""
     try:
-        response = requests.get(f"{API_BASE_URL}/options/console", timeout=10)
+        response = requests.get(f"{API_BASE_URL}/options/product", timeout=10)
+        response.raise_for_status()
+        return response.json().get("products", [])
+    except requests.exceptions.RequestException as exc:
+        st.error(f"Failed to load product options: {exc}")
+        return []
+
+
+def load_console_options(product):
+    """Load console options for a product from the API."""
+    try:
+        response = requests.get(
+            f"{API_BASE_URL}/options/console/{product}", timeout=10
+        )
         response.raise_for_status()
         return response.json().get("consoles", [])
     except requests.exceptions.RequestException as exc:
@@ -20,11 +33,11 @@ def load_console_options():
         return []
 
 
-def load_subconsole_options(console_id):
+def load_subconsole_options(product, console_id):
     """Load subconsole options for a console from the API."""
     try:
         response = requests.get(
-            f"{API_BASE_URL}/options/subconsole/{console_id}", timeout=10
+            f"{API_BASE_URL}/options/subconsole/{product}/{console_id}", timeout=10
         )
         response.raise_for_status()
         return response.json().get("subconsoles", [])
@@ -70,9 +83,9 @@ def main():
     try:
         health_response = requests.get(f"{API_BASE_URL}/health", timeout=30)
         if health_response.status_code != 200:
-            st.error("API or database lookup service is not healthy")
+            st.error("The compiler API is not ready")
             return
-        st.success("API is connected and healthy")
+        st.success("Compiler API is ready")
     except requests.exceptions.Timeout:
         st.error(f"API health check timed out. Is the API running at {API_BASE_URL}?")
         return
@@ -86,37 +99,66 @@ def main():
     col1, col2 = st.columns([1, 1])
     with col1:
         st.subheader("Document Metadata")
-        consoles = load_console_options()
-        if not consoles:
-            st.error("No console options are available")
+        products = load_product_options()
+        if not products:
+            st.error("No product options are available")
             return
-        console_options = {
-            f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
-            for item in consoles
+        product_options = {
+            (
+                item["name"]
+                if item["enabled"]
+                else f"{item['name']} (Unavailable)"
+            ): item
+            for item in products
         }
-        console_label = st.selectbox("Console", list(console_options))
-        console_id = console_options[console_label]
+        product_label = st.selectbox("Product", list(product_options), key="product")
+        selected_product = product_options[product_label]
+        product = selected_product["id"]
+        product_enabled = selected_product["enabled"]
+        console_id = None
+        sub_console_id = None
 
-        subconsoles = load_subconsole_options(console_id)
-        if len(subconsoles) == 1:
-            sub_console_id = subconsoles[0]["id"]
-            st.info(
-                f"Sub-console: {sub_console_id} - "
-                f"{subconsoles[0].get('desc_eng', 'N/A')}"
+        if not product_enabled:
+            st.warning(
+                selected_product.get("disabled_reason")
+                or f"{selected_product['name']} is unavailable."
             )
-        elif subconsoles:
-            subconsole_options = {
-                f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
-                for item in subconsoles
-            }
-            subconsole_label = st.selectbox("Sub-console", list(subconsole_options))
-            sub_console_id = subconsole_options[subconsole_label]
         else:
-            st.info("No sub-consoles are available for this console")
-            sub_console_id = 0
+            consoles = load_console_options(product)
+            if not consoles:
+                st.error("No console options are available for this product")
+            else:
+                console_options = {
+                    f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
+                    for item in consoles
+                }
+                console_label = st.selectbox(
+                    "Console", list(console_options), key=f"console_{product}"
+                )
+                console_id = console_options[console_label]
 
-        country = st.number_input("Country Code", min_value=0, value=400, step=1)
-        inst = st.number_input("Institution Code", min_value=0, value=1, step=1)
+                subconsoles = load_subconsole_options(product, console_id)
+                if len(subconsoles) == 1:
+                    sub_console_id = subconsoles[0]["id"]
+                    st.info(
+                        f"Sub-console: {sub_console_id} - "
+                        f"{subconsoles[0].get('desc_eng', 'N/A')}"
+                    )
+                elif subconsoles:
+                    subconsole_options = {
+                        f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
+                        for item in subconsoles
+                    }
+                    subconsole_label = st.selectbox(
+                        "Sub-console",
+                        list(subconsole_options),
+                        key=f"subconsole_{product}_{console_id}",
+                    )
+                    sub_console_id = subconsole_options[subconsole_label]
+                else:
+                    st.info("No sub-consoles are available for this console")
+                    sub_console_id = 0
+
         language = st.selectbox(
             "Document Language", ["-- Select Language --", "English", "Arabic"]
         )
@@ -126,7 +168,6 @@ def main():
             lang, answers_to = 2, "OTH"
         else:
             lang, answers_to = None, None
-        bank_map = st.text_input("Bank Map Code", value="")
 
     with col2:
         st.subheader("Question Generation Settings")
@@ -151,7 +192,12 @@ def main():
     if uploaded_file is not None:
         st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
 
-    if st.button("Compile Document", type="primary", use_container_width=True):
+    if st.button(
+        "Compile Document",
+        type="primary",
+        use_container_width=True,
+        disabled=not product_enabled or console_id is None,
+    ):
         if uploaded_file is None:
             st.error("Please upload a DOCX file first")
             return
@@ -163,13 +209,11 @@ def main():
             return
 
         params = {
+            "product": product,
             "console_id": console_id,
             "sub_console_id": sub_console_id,
-            "country": country,
-            "inst": inst,
             "lang": lang,
             "answers_to": answers_to,
-            "bank_map": bank_map,
             "gen_questions": gen_questions,
             "lm_base": lm_base,
             "lm_model": lm_model,

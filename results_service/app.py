@@ -7,6 +7,7 @@ import secrets
 import shutil
 import sqlite3
 from email.parser import BytesHeaderParser
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from tempfile import mkdtemp
 from typing import Any, BinaryIO
@@ -132,8 +133,11 @@ def _artifact_path(settings: Settings, job_id: str, relative: str) -> Path:
 
 
 def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> dict[str, Any]:
+    is_v2 = row["schema_version"] == "2.0"
     value: dict[str, Any] = {
         "job_id": row["job_id"],
+        "schema_version": row["schema_version"],
+        "product": row["product"],
         "status": "available",
         "created_at": row["created_at"],
         "imported_at": row["imported_at"],
@@ -143,9 +147,8 @@ def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> d
             "size_bytes": row["source_size_bytes"],
         },
         "counts": {
-            "sections": row["sections_count"],
-            "questions": row["questions_count"],
-            "assets": row["assets_count"],
+            "answers" if is_v2 else "sections": row["answers_count"] if is_v2 else row["sections_count"],
+            "questions": row["questions_count"], "assets": row["assets_count"],
         },
         "language": row["language"],
         "console": row["console"],
@@ -180,6 +183,37 @@ def _load_sections(settings: Settings, row: sqlite3.Row, artifacts: list[sqlite3
     return []
 
 
+def _load_recordset(settings: Settings, row: sqlite3.Row, artifacts: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    complete_id = row["complete_artifact_id"]
+    artifact = next((item for item in artifacts if item["id"] == complete_id), None)
+    if artifact is None:
+        return []
+    try:
+        with _artifact_path(settings, row["job_id"], artifact["path"]).open("r", encoding="utf-8") as source:
+            document = json.load(source)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return []
+    if isinstance(document, dict) and isinstance(document.get("recordset"), list):
+        return document["recordset"]
+    return []
+
+
+class _PlainTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def _plain_html(value: str) -> str:
+    parser = _PlainTextParser()
+    parser.feed(value)
+    parser.close()
+    return " ".join(" ".join(parser.parts).split())
+
+
 def _section_id(section: Any, index: int) -> str:
     if isinstance(section, dict):
         for key in ("section_id", "id", "slug"):
@@ -198,7 +232,7 @@ def _query_jobs(db: Database, parameters: Any, *, page: int, page_size: int) -> 
         values.extend([term, term])
     for query_name, column in (
         ("filename", "source_filename"), ("job_id", "job_id"), ("language", "language"),
-        ("console", "console"), ("subconsole", "subconsole"),
+        ("product", "product"), ("console", "console"), ("subconsole", "subconsole"),
     ):
         value = (parameters.get(query_name) or "").strip()
         if value:
@@ -342,7 +376,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.initialize()
     limiter = LoginLimiter()
     dummy_password_hash = hash_password("not-a-real-user-password")
-    app = FastAPI(title="Internal Results Service", version="1.0.0")
+    app = FastAPI(title="Internal Results Service", version="2.0.0")
     app.state.settings = settings
     app.state.db = db
 
@@ -453,21 +487,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"<input name='{name}' placeholder='{label}' value='{html.escape(request.query_params.get(name, ''), quote=True)}'>"
             for name, label in (
                 ("q", "Filename or job ID"), ("date_from", "From date"), ("date_to", "To date"),
-                ("language", "Language"), ("console", "Console"), ("subconsole", "Subconsole"),
+                ("language", "Language"), ("product", "Product"), ("console", "Console"),
+                ("subconsole", "Subconsole"),
             )
         )
         table_rows = "".join(
             "<tr>"
             f"<td><a href='/results/{quote(row['job_id'], safe='')}'>{html.escape(row['job_id'])}</a></td>"
             f"<td>{html.escape(row['source_filename'])}</td><td>{html.escape(row['created_at'])}</td>"
-            f"<td>{html.escape(row['language'] or '')}</td><td>{html.escape(row['console'] or '')}</td>"
-            f"<td>{row['sections_count']} / {row['questions_count']} / {row['assets_count']}</td></tr>"
+            f"<td>{html.escape(row['language'] or '')}</td><td>{html.escape(row['product'] or '')}</td>"
+            f"<td>{html.escape(row['console'] or '')}</td>"
+            f"<td>{row['answers_count'] if row['schema_version'] == '2.0' else row['sections_count']} "
+            f"{'answers' if row['schema_version'] == '2.0' else 'sections'} / {row['questions_count']} questions / "
+            f"{row['assets_count']} assets</td></tr>"
             for row in rows
         )
         body = (
             _header(identity, identity.csrf_token or "") + "<main><h1>Available results</h1>"
             f"<form class='filters' method='get'>{fields}<button>Filter</button></form><p>{total} job(s)</p>"
-            "<table><thead><tr><th>Job</th><th>Source</th><th>Created</th><th>Language</th><th>Console</th><th>Sections / Questions / Assets</th></tr></thead>"
+            "<table><thead><tr><th>Job</th><th>Source</th><th>Created</th><th>Language</th><th>Product</th><th>Console</th><th>Counts</th></tr></thead>"
             f"<tbody>{table_rows}</tbody></table></main>"
         )
         return _page("Results", body)
@@ -481,17 +519,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(404, "Job not found")
         artifacts = _artifacts(db, job_id)
-        sections = _load_sections(settings, row, artifacts)
         artifact_items = "".join(
             f"<li><a href='/results/{quote(job_id, safe='')}/artifacts/{item['id']}'>{html.escape(item['path'])}</a> "
             f"<small>{html.escape(item['type'])}, {item['size_bytes']} bytes</small></li>"
             for item in artifacts
         )
-        section_cards = "".join(
-            f"<section class='card'><h3>Section {html.escape(_section_id(section, index))}</h3>"
-            f"<pre>{html.escape(json.dumps(section, ensure_ascii=False, indent=2) if not isinstance(section, str) else section)}</pre></section>"
-            for index, section in enumerate(sections)
-        ) or "<p class='muted'>No complete JSON sections were found.</p>"
+        if row["schema_version"] == "2.0":
+            recordset = _load_recordset(settings, row, artifacts)
+            answer_cards: list[str] = []
+            for answer in recordset:
+                answer_html = answer["ANSWER_TEXT_AR"] if answer["ANSWER_TEXT_AR"] is not None else answer["ANSWER_TEXT_OTH"]
+                questions = "".join(
+                    f"<li><strong>{question['ID']}</strong>: {html.escape(question['QUESTION_TEXT'])}</li>"
+                    for question in answer["questions"]
+                ) or "<li class='muted'>No questions</li>"
+                answer_cards.append(
+                    f"<section class='card'><h3>Answer {answer['ID']}</h3>"
+                    f"<h4>Plain text</h4><p>{html.escape(_plain_html(answer_html))}</p>"
+                    f"<h4>HTML source</h4><pre>{html.escape(answer_html)}</pre>"
+                    f"<h4>Questions</h4><ol>{questions}</ol></section>"
+                )
+            result_heading = "Answers"
+            result_cards = "".join(answer_cards) or "<p class='muted'>No answers were found.</p>"
+        else:
+            sections = _load_sections(settings, row, artifacts)
+            result_heading = "Sections in source order"
+            result_cards = "".join(
+                f"<section class='card'><h3>Section {html.escape(_section_id(section, index))}</h3>"
+                f"<pre>{html.escape(json.dumps(section, ensure_ascii=False, indent=2) if not isinstance(section, str) else section)}</pre></section>"
+                for index, section in enumerate(sections)
+            ) or "<p class='muted'>No complete JSON sections were found.</p>"
         admin_form = ""
         if identity.role == "admin":
             admin_form = (
@@ -505,7 +562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"<p><a href='/results/{quote(job_id, safe='')}/original'>Download original DOCX</a> &nbsp; "
             f"<a href='/results/{quote(job_id, safe='')}/bundle'>Download complete ZIP</a></p>"
             f"<div class='card'><h2>Metadata</h2><pre>{metadata}</pre><h2>Artifacts</h2><ul>{artifact_items}</ul>{admin_form}</div>"
-            f"<h2>Sections in source order</h2>{section_cards}</main>"
+            f"<h2>{result_heading}</h2>{result_cards}</main>"
         )
         return _page(job_id, body)
 
@@ -537,10 +594,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Bundle is unavailable")
         return FileResponse(path, media_type="application/zip", filename=f"{job_id}.zip")
 
+    def asset_response(job_id: str, asset_path: str) -> FileResponse:
+        if not asset_path or "\\" in asset_path:
+            raise HTTPException(404, "Asset not found")
+        relative = PurePosixPath(asset_path)
+        if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+            raise HTTPException(404, "Asset not found")
+        stored_path = "assets/" + relative.as_posix()
+        with db.connect() as connection:
+            artifact = connection.execute(
+                "SELECT * FROM artifacts WHERE job_id = ? AND type = 'asset' AND path = ?",
+                (job_id, stored_path),
+            ).fetchone()
+        if artifact is None:
+            raise HTTPException(404, "Asset not found")
+        path = _artifact_path(settings, job_id, stored_path)
+        if not path.is_file():
+            raise HTTPException(404, "Asset file is unavailable")
+        return FileResponse(
+            path,
+            filename=relative.name,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"},
+        )
+
     @app.get("/results/{job_id}/artifacts/{artifact_id}")
     async def portal_artifact(job_id: str, artifact_id: int, request: Request):
         _require_session(request, db)
         return artifact_response(job_id, artifact_id)
+
+    @app.get("/results/{job_id}/assets/{asset_path:path}")
+    async def portal_asset(job_id: str, asset_path: str, request: Request):
+        _require_session(request, db)
+        return asset_response(job_id, asset_path)
 
     @app.get("/results/{job_id}/bundle")
     async def portal_bundle(job_id: str, request: Request):
@@ -615,6 +700,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = _job_row(db, job_id)
         if row is None:
             raise HTTPException(404, "Job not found")
+        if row["schema_version"] == "2.0":
+            raise HTTPException(409, "This v2 job exposes answers through /api/v2/jobs/{job_id}/recordset")
         sections = _load_sections(settings, row, _artifacts(db, job_id))
         return {"job_id": job_id, "sections": sections}
 
@@ -624,6 +711,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = _job_row(db, job_id)
         if row is None:
             raise HTTPException(404, "Job not found")
+        if row["schema_version"] == "2.0":
+            raise HTTPException(409, "This v2 job does not contain v1 sections")
         sections = _load_sections(settings, row, _artifacts(db, job_id))
         for index, section in enumerate(sections):
             if _section_id(section, index) == section_id:
@@ -639,5 +728,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_bundle(job_id: str, request: Request):
         _require_api(request, db, "read", allow_session=True)
         return bundle_response(job_id)
+
+    @app.get("/api/v2/jobs/{job_id}/recordset")
+    async def api_recordset(job_id: str, request: Request):
+        _require_api(request, db, "read", allow_session=True)
+        row = _job_row(db, job_id)
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        if row["schema_version"] != "2.0":
+            raise HTTPException(409, "This v1 job exposes sections through /api/v1/jobs/{job_id}/sections")
+        return {"job_id": job_id, "recordset": _load_recordset(settings, row, _artifacts(db, job_id))}
+
+    @app.get("/api/v2/jobs/{job_id}/answers/{answer_id}")
+    async def api_answer(job_id: str, answer_id: int, request: Request):
+        _require_api(request, db, "read", allow_session=True)
+        row = _job_row(db, job_id)
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        if row["schema_version"] != "2.0":
+            raise HTTPException(409, "This v1 job does not contain v2 answers")
+        answer = next(
+            (item for item in _load_recordset(settings, row, _artifacts(db, job_id)) if item["ID"] == answer_id),
+            None,
+        )
+        if answer is None:
+            raise HTTPException(404, "Answer not found")
+        return {"job_id": job_id, "answer_id": answer_id, "answer": answer}
+
+    @app.get("/api/v2/jobs/{job_id}/assets/{asset_path:path}")
+    async def api_asset(job_id: str, asset_path: str, request: Request):
+        _require_api(request, db, "read", allow_session=True)
+        return asset_response(job_id, asset_path)
 
     return app

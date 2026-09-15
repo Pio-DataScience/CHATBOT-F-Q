@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     console TEXT,
     subconsole TEXT,
     manifest_json TEXT NOT NULL,
-    complete_artifact_id INTEGER
+    complete_artifact_id INTEGER,
+    schema_version TEXT NOT NULL DEFAULT '1.0',
+    product TEXT,
+    answers_count INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at DESC, job_id);
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -77,6 +80,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_events(occurred_at DESC);
 """
 
+SCHEMA_VERSION = 2
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -89,6 +94,25 @@ class Database:
     def initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            migrations = {
+                "schema_version": "ALTER TABLE jobs ADD COLUMN schema_version TEXT NOT NULL DEFAULT '1.0'",
+                "product": "ALTER TABLE jobs ADD COLUMN product TEXT",
+                "answers_count": "ALTER TABLE jobs ADD COLUMN answers_count INTEGER",
+            }
+            for column, statement in migrations.items():
+                if column not in columns:
+                    connection.execute(statement)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS jobs_product_dimensions_idx "
+                "ON jobs(product, console, subconsole, language)"
+            )
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
             connection.execute("PRAGMA journal_mode = WAL")
 
     @contextmanager

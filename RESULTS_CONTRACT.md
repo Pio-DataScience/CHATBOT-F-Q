@@ -2,75 +2,97 @@
 
 ## Compatibility
 
-The current schema version is `1.0`. Consumers must check `schema_version` and reject unsupported major versions. New optional fields may be added without changing the major version; existing fields will not be renamed or removed within version 1.x.
+The compiler emits schema version `2.0`. Consumers must read `manifest.json`, check `schema_version`, and reject unsupported major versions. The results service continues to accept and expose previously produced `1.0` jobs.
 
-Machine-readable schemas are available at `schemas/result-v1.0.schema.json` and `schemas/manifest-v1.0.schema.json`.
+Machine-readable schemas are available at:
 
-`complete/result.json` is canonical. All shards are derived views of its ordered `sections` array.
+- `schemas/result-v2.0.schema.json`
+- `schemas/manifest-v2.0.schema.json`
+- `schemas/result-v1.0.schema.json` and `schemas/manifest-v1.0.schema.json` for legacy jobs
+
+## Package Layout
+
+Each ZIP contains exactly one top-level job directory:
+
+```text
+<job-id>/
+  manifest.json
+  source/original.docx
+  complete/result.json
+  assets/<sha256>.<extension>
+```
+
+The `assets/` directory is omitted when the document has no images. Version 2 has no section or size shards. Every file except `manifest.json` is declared as an artifact.
 
 ## Complete Result
 
+`complete/result.json` is UTF-8 JSON whose root contains exactly `recordset`:
+
 ```json
 {
-  "schema_version": "1.0",
-  "job": {
-    "id": "32-character-job-id",
-    "created_at": "2026-09-09T10:30:00.000000Z",
-    "source": {
-      "filename": "manual.docx",
-      "sha256": "hexadecimal-sha256",
-      "size_bytes": 125000
-    },
-    "metadata": {
-      "country": 400,
-      "institution": 1,
-      "language": 2,
-      "console": 10,
-      "subconsole": 20,
-      "bank_map": "",
-      "answers_to": "OTH"
-    }
-  },
-  "sections": [
+  "recordset": [
     {
-      "section_id": "sec-login",
-      "order": 1,
-      "slug": "sec-login",
-      "heading": "How do I log in?",
-      "heading_level": 2,
-      "answer": {
-        "html": "<div class=\"faq-a\"><p>Use your credentials.</p></div>",
-        "text": "Use your credentials."
-      },
+      "ID": 1,
+      "PRODUCT": "BANKBI",
+      "CONSOLE_CODE": 1,
+      "SUB_CONSOLE_CODE": 1,
+      "COUNTRY_CODE": 0,
+      "INST_CODE": 0,
+      "BANK_MAP_CODE": "0",
+      "ANSWER_TEXT_AR": null,
+      "CREATED_AT": "2026-09-14T10:30:00.000000Z",
+      "ANSWER_TEXT_OTH": "<div class=\"faq-a\"><p>Use your credentials.</p></div>",
+      "LANG_ID": 2,
       "questions": [
-        {"type": "heading", "text": "How do I log in?"},
-        {"type": "generated", "text": "What are the login steps?"}
+        {
+          "ID": 1,
+          "PRODUCT": "BANKBI",
+          "COUNTRY_CODE": 0,
+          "INST_CODE": 0,
+          "LANG_ID": 2,
+          "CONSOLE_CODE": 1,
+          "SUB_CONSOLE_CODE": 1,
+          "BANK_MAP_CODE": "0",
+          "QUESTION_TEXT": "How do I log in?",
+          "VECTOR_CSV": "0",
+          "HIT_COUNT": 0,
+          "ANSWER_ID": 1
+        }
       ]
     }
   ]
 }
 ```
 
-Guarantees:
+Contract guarantees:
 
-- `job.id` is unique within the service.
-- `section_id` is unique within a job, including when source headings produce duplicate slugs.
-- `order` is one-based and preserves source document order.
-- A heading question always exists, even when LLM generation is disabled or fails.
-- Asset paths in answer HTML are relative to the job root, such as `assets/<sha256>.png`.
-- JSON is UTF-8 and retains non-ASCII text.
+- Answer and question IDs are unique, one-based, and sequential within a job.
+- Each question's `ANSWER_ID` equals its parent answer's `ID`.
+- `PRODUCT`, `LANG_ID`, `CONSOLE_CODE`, and `SUB_CONSOLE_CODE` match the manifest metadata in every row.
+- `COUNTRY_CODE` and `INST_CODE` are integer `0`; `BANK_MAP_CODE` and `VECTOR_CSV` are string `"0"`; `HIT_COUNT` is integer `0`.
+- `ANSWER_TEXT_AR` is populated only when `metadata.answers_to` is `AR`; otherwise `ANSWER_TEXT_OTH` is populated.
+- Every answer has at least its source heading as a question. Generated alternatives follow it in source order.
+- `QUESTION_TEXT` is at most 1000 characters.
+- Answer image sources are declared relative assets such as `assets/<sha256>.png`. Inline data and remote image URLs are not valid in v2 packages.
+
+Supported product values are `BANKBI` and `BPM`. BANKBI compilation is enabled. BPM remains represented in the contract but is disabled in `config/products.json` until its console mappings are configured.
 
 ## Manifest
 
-`manifest.json` is the package inventory. Every file except the manifest itself is declared under `artifacts` with:
+`manifest.json` contains:
 
-- `type`
-- Relative POSIX `path`
-- `size_bytes`
-- `sha256`
-- Optional `records`
+- `schema_version`: `"2.0"`
+- `job_id`: the path-safe job identifier and ZIP root directory
+- `status`: `"available"`
+- `id_scope`: `"job"`
+- `created_at`: UTC ISO-8601 timestamp ending in `Z`
+- `product`: `BANKBI` or `BPM`
+- `metadata`: product, console, subconsole, language, answer target, and scalar processing metadata
+- `source`: original filename, byte size, and SHA-256
+- `counts`: answers, questions, assets, and artifacts
+- `artifacts`: exactly one source artifact, one complete artifact, and zero or more asset artifacts
 
-The results service validates the package layout, declared inventory, sizes, and checksums before publishing it.
+The results service validates the ZIP layout, file inventory, dimensions, IDs, joins, counts, sizes, checksums, timestamps, answer columns, and asset references before making a job available.
 
 ## Machine API
 
@@ -86,25 +108,31 @@ Send it as a bearer token:
 Authorization: Bearer rs_generated_token
 ```
 
-Available endpoints:
+Catalog and download endpoints support both schema versions:
 
 ```text
 GET /api/v1/jobs?page=1&page_size=20
 GET /api/v1/jobs/{job_id}
 GET /api/v1/jobs/{job_id}/manifest
-GET /api/v1/jobs/{job_id}/sections
-GET /api/v1/jobs/{job_id}/sections/{section_id}
 GET /api/v1/jobs/{job_id}/artifacts/{artifact_id}
 GET /api/v1/jobs/{job_id}/bundle
 ```
 
-Job listing filters include `q`, `filename`, `job_id`, `date_from`, `date_to`, `language`, `console`, and `subconsole`. `page_size` must be between 1 and 100.
+Version 2 result endpoints:
 
-Example:
-
-```powershell
-$headers = @{ Authorization = "Bearer rs_generated_token" }
-Invoke-RestMethod -Headers $headers -Uri "http://server:8100/api/v1/jobs?page_size=50"
+```text
+GET /api/v2/jobs/{job_id}/recordset
+GET /api/v2/jobs/{job_id}/answers/{answer_id}
+GET /api/v2/jobs/{job_id}/assets/{sha256}.{extension}
 ```
+
+Legacy version 1 section endpoints remain available only for v1 jobs:
+
+```text
+GET /api/v1/jobs/{job_id}/sections
+GET /api/v1/jobs/{job_id}/sections/{section_id}
+```
+
+Job listing filters include `q`, `filename`, `job_id`, `date_from`, `date_to`, `language`, `product`, `console`, and `subconsole`. `page_size` must be between 1 and 100.
 
 Consumers should record the job ID and artifact checksum after successful ingestion so retries do not create duplicate downstream records.

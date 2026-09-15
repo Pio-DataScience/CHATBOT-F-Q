@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import sqlite3
 import zipfile
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from results_service import create_app
-from results_service.database import utc_now
+from results_service.database import Database, utc_now
 from results_service.security import hash_opaque_token, hash_password
 from src.results import create_job_bundle, export_job
 
@@ -59,6 +60,63 @@ def _package(job_id: str = "job-001", *, wrong_checksum: bool = False, extra_ent
         archive.writestr(f"{job_id}/complete.json", complete)
         for name, value in extra_entries or []:
             archive.writestr(name, value)
+    return output.getvalue()
+
+
+def _v2_package(
+    job_id: str = "v2-job",
+    *,
+    product: str = "BANKBI",
+    with_asset: bool = True,
+    answer_html: str | None = None,
+    mutate_document=None,
+    mutate_manifest=None,
+) -> bytes:
+    source = b"PK\x03\x04v2-source-document"
+    asset = b"\x89PNG\r\n\x1a\nv2-image"
+    asset_path = f"assets/{_digest(asset)}.png"
+    if answer_html is None:
+        answer_html = f'<div><p>Safe &amp; useful</p><img src="{asset_path}"></div>' if with_asset else "<p>Safe answer</p>"
+    metadata = {"product": product, "console": 10, "subconsole": 20, "lang": 2, "answers_to": "OTH"}
+    question = {
+        "ID": 1, "PRODUCT": product, "COUNTRY_CODE": 0, "INST_CODE": 0,
+        "LANG_ID": 2, "CONSOLE_CODE": 10, "SUB_CONSOLE_CODE": 20,
+        "BANK_MAP_CODE": "0", "QUESTION_TEXT": "How does this work?",
+        "VECTOR_CSV": "0", "HIT_COUNT": 0, "ANSWER_ID": 1,
+    }
+    answer = {
+        "ID": 1, "PRODUCT": product, "CONSOLE_CODE": 10, "SUB_CONSOLE_CODE": 20,
+        "COUNTRY_CODE": 0, "INST_CODE": 0, "BANK_MAP_CODE": "0",
+        "ANSWER_TEXT_AR": None, "CREATED_AT": "2026-09-09T10:00:00Z",
+        "ANSWER_TEXT_OTH": answer_html, "LANG_ID": 2, "questions": [question],
+    }
+    document = {"recordset": [answer]}
+    if mutate_document:
+        mutate_document(document)
+    complete = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode()
+    files = {"source/original.docx": source, "complete/result.json": complete}
+    if with_asset:
+        files[asset_path] = asset
+    artifacts = [
+        {"type": "source", "path": "source/original.docx", "size_bytes": len(source), "sha256": _digest(source)},
+        {"type": "complete", "path": "complete/result.json", "size_bytes": len(complete), "sha256": _digest(complete), "records": len(document["recordset"])},
+    ]
+    if with_asset:
+        artifacts.append({"type": "asset", "path": asset_path, "size_bytes": len(asset), "sha256": _digest(asset)})
+    manifest = {
+        "schema_version": "2.0", "job_id": job_id, "status": "available", "id_scope": "job",
+        "created_at": "2026-09-09T10:00:00Z", "product": product, "metadata": metadata,
+        "source": {"filename": "manual.docx", "sha256": _digest(source), "size_bytes": len(source)},
+        "counts": {"answers": len(document["recordset"]), "questions": sum(len(item["questions"]) for item in document["recordset"]), "assets": int(with_asset), "artifacts": len(artifacts)},
+        "artifacts": artifacts,
+    }
+    if mutate_manifest:
+        mutate_manifest(manifest)
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"{job_id}/manifest.json", json.dumps(manifest))
+        for name, value in files.items():
+            archive.writestr(f"{job_id}/{name}", value)
     return output.getvalue()
 
 
@@ -127,6 +185,103 @@ def test_import_validates_and_persists_package(service):
     assert duplicate.json()["error"]["code"] == "duplicate_job"
 
 
+def test_migrates_existing_v1_catalog_in_place(tmp_path: Path):
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, imported_at TEXT NOT NULL,
+                source_filename TEXT NOT NULL, source_sha256 TEXT NOT NULL,
+                source_size_bytes INTEGER NOT NULL, sections_count INTEGER NOT NULL,
+                questions_count INTEGER NOT NULL, assets_count INTEGER NOT NULL,
+                language TEXT, console TEXT, subconsole TEXT, manifest_json TEXT NOT NULL,
+                complete_artifact_id INTEGER
+            );
+            INSERT INTO jobs VALUES (
+                'legacy', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'old.docx',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 12,
+                3, 4, 0, 'en', '10', '20', '{}', NULL
+            );
+            """
+        )
+    Database(path).initialize()
+    with sqlite3.connect(path) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute("SELECT * FROM jobs WHERE job_id = 'legacy'").fetchone()
+        assert row["sections_count"] == 3
+        assert row["schema_version"] == "1.0"
+        assert row["product"] is None
+        assert row["answers_count"] is None
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        indexes = {item[1] for item in connection.execute("PRAGMA index_list(jobs)")}
+        assert "jobs_product_dimensions_idx" in indexes
+
+
+def test_imports_strict_v2_and_filters_product(service):
+    client, app, storage, _ = service
+    assert _import(client, _v2_package("bank-job", product="BANKBI")).status_code == 201
+    assert _import(client, _v2_package("bpm-job", product="BPM", with_asset=False)).status_code == 201
+    headers = {"Authorization": "Bearer read-secret"}
+    listing = client.get("/api/v1/jobs?product=BANKBI", headers=headers)
+    assert listing.status_code == 200
+    assert [item["job_id"] for item in listing.json()["items"]] == ["bank-job"]
+    item = listing.json()["items"][0]
+    assert item["schema_version"] == "2.0"
+    assert item["product"] == "BANKBI"
+    assert item["counts"] == {"answers": 1, "questions": 1, "assets": 1}
+    with app.state.db.connect() as connection:
+        row = connection.execute("SELECT * FROM jobs WHERE job_id = 'bank-job'").fetchone()
+        assert row["answers_count"] == 1
+        assert row["sections_count"] == 0
+    assert (storage / "jobs" / "bpm-job" / "complete" / "result.json").is_file()
+
+
+def test_rejects_malformed_v2_records_counts_and_assets(service):
+    client, app, storage, _ = service
+
+    def answer(document):
+        return document["recordset"][0]
+
+    cases = [
+        ("bad-id", lambda doc: (answer(doc).__setitem__("ID", 2), answer(doc)["questions"][0].__setitem__("ANSWER_ID", 2)), None, True, "invalid_ids"),
+        ("bad-join", lambda doc: answer(doc)["questions"][0].__setitem__("ANSWER_ID", 2), None, True, "invalid_join"),
+        ("bad-dimension", lambda doc: answer(doc)["questions"][0].__setitem__("LANG_ID", 3), None, True, "dimension_mismatch"),
+        ("bad-zero", lambda doc: answer(doc).__setitem__("COUNTRY_CODE", 1), None, True, "dimension_mismatch"),
+        ("bad-question", lambda doc: answer(doc)["questions"][0].__setitem__("QUESTION_TEXT", "x" * 1001), None, True, "invalid_recordset"),
+        ("bad-count", None, lambda manifest: manifest["counts"].__setitem__("questions", 2), True, "count_mismatch"),
+        ("bad-asset-count", None, lambda manifest: manifest["counts"].__setitem__("assets", 0), True, "count_mismatch"),
+        ("source-records", None, lambda manifest: manifest["artifacts"][0].__setitem__("records", None), True, "invalid_manifest"),
+    ]
+    for job_id, mutate_document, mutate_manifest, with_asset, code in cases:
+        response = _import(
+            client,
+            _v2_package(
+                job_id,
+                with_asset=with_asset,
+                mutate_document=mutate_document,
+                mutate_manifest=mutate_manifest,
+            ),
+        )
+        assert response.status_code == 400, job_id
+        assert response.json()["error"]["code"] == code, job_id
+
+    for job_id, source in (
+        ("undeclared-asset", '<img src="assets/missing.png">'),
+        ("traversal-asset", '<img src="assets/../secret.png">'),
+        ("absolute-asset", '<img src="/assets/secret.png">'),
+        ("inline-asset", '<img src="data:image/png;base64,YQ==">'),
+        ("remote-asset", '<img src="https://example.test/image.png">'),
+    ):
+        response = _import(client, _v2_package(job_id, with_asset=False, answer_html=source))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] in {"undeclared_asset_reference", "unsafe_path", "unsafe_asset_reference"}
+
+    with app.state.db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    assert not any((storage / "jobs").iterdir())
+
+
 def test_accepts_streamed_multipart_upload(service):
     client, _app, storage, _ = service
     package = _package("multipart-job")
@@ -140,7 +295,30 @@ def test_accepts_streamed_multipart_upload(service):
     assert (storage / "bundles" / "multipart-job.zip").read_bytes() == package
 
 
-def test_imports_real_exporter_package_and_indexes_nested_metadata(service, tmp_path: Path):
+def test_import_directory_finalization_falls_back_atomically(service, monkeypatch):
+    client, _app, storage, _ = service
+    destination = storage / "jobs" / "retry-job"
+    original_replace = __import__("os").replace
+    attempts = 0
+
+    def locked_replace(source, target):
+        nonlocal attempts
+        if Path(target) == destination:
+            attempts += 1
+            if attempts <= 4:
+                assert not destination.exists()
+                raise PermissionError("temporarily locked")
+        return original_replace(source, target)
+
+    monkeypatch.setattr("results_service.packages.os.replace", locked_replace)
+    monkeypatch.setattr("results_service.packages.time.sleep", lambda _delay: None)
+    assert _import(client, _v2_package("retry-job", with_asset=False)).status_code == 201
+    assert attempts == 5
+    assert (destination / "manifest.json").is_file()
+    assert not any((storage / "jobs").glob(".retry-job.import-*"))
+
+
+def test_imports_real_v2_exporter_package_and_indexes_metadata(service, tmp_path: Path):
     client, _app, _storage, _ = service
     source = tmp_path / "manual.docx"
     source.write_bytes(b"PK\x03\x04test-document")
@@ -159,19 +337,21 @@ def test_imports_real_exporter_package_and_indexes_nested_metadata(service, tmp_
         source,
         [item],
         [{"slug": "sec-login", "heading": item["heading"], "level": 2, "alternatives": []}],
-        {"language": 2, "console": 10, "subconsole": 20},
+        {"product": "BANKBI", "lang": 2, "console": 10, "subconsole": 20, "answers_to": "OTH"},
         "exported-job",
     )
     bundle = create_job_bundle(job_dir)
 
     assert _import(client, bundle.read_bytes()).status_code == 201
     listing = client.get(
-        "/api/v1/jobs?language=2&console=10&subconsole=20",
+        "/api/v1/jobs?product=BANKBI&language=2&console=10&subconsole=20",
         headers={"Authorization": "Bearer read-secret"},
     )
     assert listing.status_code == 200
     assert listing.json()["total"] == 1
     assert listing.json()["items"][0]["job_id"] == "exported-job"
+    assert listing.json()["items"][0]["schema_version"] == "2.0"
+    assert listing.json()["items"][0]["counts"]["answers"] == 1
 
     assert _login(client, "admin", "correct horse battery staple").status_code == 303
     original = client.get("/results/exported-job/original")
@@ -233,6 +413,59 @@ def test_listing_detail_sections_and_downloads(service):
     artifact_id = next(item["id"] for item in artifacts if item["path"] == "complete.json")
     assert client.get(f"/api/v1/jobs/job-001/artifacts/{artifact_id}", headers=headers).status_code == 200
     assert client.get("/api/v1/jobs/job-001/bundle", headers=headers).content == package
+    assert client.get("/api/v2/jobs/job-001/recordset", headers=headers).status_code == 409
+
+
+def test_v2_portal_recordset_assets_downloads_and_deletion(service):
+    client, app, storage, _ = service
+    package = _v2_package(
+        "portal-v2",
+        answer_html='<div><p>Hello <b>reader</b></p><script>alert("unsafe")</script>'
+        '<img src="assets/' + _digest(b"\x89PNG\r\n\x1a\nv2-image") + '.png"></div>',
+    )
+    assert _import(client, package).status_code == 201
+    headers = {"Authorization": "Bearer read-secret"}
+
+    recordset = client.get("/api/v2/jobs/portal-v2/recordset", headers=headers)
+    assert recordset.status_code == 200
+    assert recordset.json()["recordset"][0]["ID"] == 1
+    answer = client.get("/api/v2/jobs/portal-v2/answers/1", headers=headers)
+    assert answer.status_code == 200
+    assert answer.json()["answer"]["questions"][0]["ANSWER_ID"] == 1
+    assert client.get("/api/v2/jobs/portal-v2/answers/999", headers=headers).status_code == 404
+    old_sections = client.get("/api/v1/jobs/portal-v2/sections", headers=headers)
+    assert old_sections.status_code == 409
+    assert client.get("/api/v2/jobs/job-001/recordset", headers=headers).status_code == 404
+
+    asset_name = _digest(b"\x89PNG\r\n\x1a\nv2-image") + ".png"
+    assert client.get(f"/results/portal-v2/assets/{asset_name}").status_code == 401
+    asset = client.get(f"/api/v2/jobs/portal-v2/assets/{asset_name}", headers=headers)
+    assert asset.status_code == 200
+    assert asset.content == b"\x89PNG\r\n\x1a\nv2-image"
+    assert asset.headers["x-content-type-options"] == "nosniff"
+    assert "attachment" in asset.headers["content-disposition"]
+    assert client.get("/api/v1/jobs/portal-v2/bundle", headers=headers).content == package
+
+    assert _login(client, "admin", "correct horse battery staple").status_code == 303
+    page = client.get("/results/portal-v2")
+    assert page.status_code == 200
+    assert "Answer 1" in page.text
+    assert "Hello reader alert(&quot;unsafe&quot;)" in page.text
+    assert "&lt;script&gt;alert(&quot;unsafe&quot;)&lt;/script&gt;" in page.text
+    assert '<script>alert("unsafe")</script>' not in page.text
+    assert "How does this work?" in page.text
+    assert client.get(f"/results/portal-v2/assets/{asset_name}").status_code == 200
+    listing = client.get("/results")
+    assert "Product" in listing.text
+    assert "1 answers / 1 questions / 1 assets" in listing.text
+
+    csrf = re.findall(r"name='csrf_token' value='([^']+)'", page.text)[-1]
+    deleted = client.post("/results/portal-v2/delete", data={"csrf_token": csrf}, follow_redirects=False)
+    assert deleted.status_code == 303
+    assert not (storage / "jobs" / "portal-v2").exists()
+    assert not (storage / "bundles" / "portal-v2.zip").exists()
+    with app.state.db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs WHERE job_id = 'portal-v2'").fetchone()[0] == 0
 
 
 def test_browser_login_escapes_preview_and_admin_deletes(service):

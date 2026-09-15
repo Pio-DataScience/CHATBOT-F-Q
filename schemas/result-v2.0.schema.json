@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://internal.example/schemas/faq-result-v2.0.schema.json",
+  "title": "FAQ Complete Result 2.0",
+  "type": "object",
+  "required": ["recordset"],
+  "properties": {
+    "recordset": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/answer"}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "product": {"enum": ["BANKBI", "BPM"]},
+    "question": {
+      "type": "object",
+      "required": [
+        "ID", "PRODUCT", "COUNTRY_CODE", "INST_CODE", "LANG_ID",
+        "CONSOLE_CODE", "SUB_CONSOLE_CODE", "BANK_MAP_CODE",
+        "QUESTION_TEXT", "VECTOR_CSV", "HIT_COUNT", "ANSWER_ID"
+      ],
+      "properties": {
+        "ID": {"type": "integer", "minimum": 1},
+        "PRODUCT": {"$ref": "#/$defs/product"},
+        "COUNTRY_CODE": {"const": 0},
+        "INST_CODE": {"const": 0},
+        "LANG_ID": {"type": "integer"},
+        "CONSOLE_CODE": {"type": "integer"},
+        "SUB_CONSOLE_CODE": {"type": "integer"},
+        "BANK_MAP_CODE": {"const": "0"},
+        "QUESTION_TEXT": {"type": "string", "maxLength": 1000},
+        "VECTOR_CSV": {"const": "0"},
+        "HIT_COUNT": {"const": 0},
+        "ANSWER_ID": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "answer": {
+      "type": "object",
+      "required": [
+        "ID", "PRODUCT", "CONSOLE_CODE", "SUB_CONSOLE_CODE",
+        "COUNTRY_CODE", "INST_CODE", "BANK_MAP_CODE", "ANSWER_TEXT_AR",
+        "CREATED_AT", "ANSWER_TEXT_OTH", "LANG_ID", "questions"
+      ],
+      "properties": {
+        "ID": {"type": "integer", "minimum": 1},
+        "PRODUCT": {"$ref": "#/$defs/product"},
+        "CONSOLE_CODE": {"type": "integer"},
+        "SUB_CONSOLE_CODE": {"type": "integer"},
+        "COUNTRY_CODE": {"const": 0},
+        "INST_CODE": {"const": 0},
+        "BANK_MAP_CODE": {"const": "0"},
+        "ANSWER_TEXT_AR": {"type": ["string", "null"]},
+        "CREATED_AT": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "ANSWER_TEXT_OTH": {"type": ["string", "null"]},
+        "LANG_ID": {"type": "integer"},
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/question"}
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "ANSWER_TEXT_AR": {"type": "string"},
+            "ANSWER_TEXT_OTH": {"const": null}
+          }
+        },
+        {
+          "properties": {
+            "ANSWER_TEXT_AR": {"const": null},
+            "ANSWER_TEXT_OTH": {"type": "string"}
+          }
+        }
+      ]
+    }
+  }
+}

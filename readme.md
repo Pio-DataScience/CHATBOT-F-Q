@@ -1,6 +1,6 @@
 # FAQ Document Processing System
 
-This system converts DOCX manuals into versioned JSON result packages. Each document becomes an isolated job that can be viewed and downloaded from an authenticated internal results portal. Oracle is used only to retrieve console and sub-console options; generated FAQ results are no longer inserted into Oracle.
+This system converts DOCX manuals into versioned JSON result packages. Each document becomes an isolated job that can be viewed and downloaded from an authenticated internal results portal. Product, console, and sub-console ownership is defined in `config/products.json`; the compiler does not require Oracle.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ This system converts DOCX manuals into versioned JSON result packages. Each docu
 Streamlit GUI :8501
     -> Compiler API :8000
         -> DOCX conversion and optional LM Studio generation :1234
-        -> complete JSON, section shards, 10 MiB shards, assets, source DOCX
+        -> database-shaped complete JSON, deduplicated assets, source DOCX
         -> authenticated publication
     -> Results service and portal :8100
 ```
@@ -26,7 +26,7 @@ python -m pip install -r requirements.txt
 Copy-Item .env.template .env
 ```
 
-Update `.env` with the Oracle lookup credentials, LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
+Update `.env` with the LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
 
 ## First-Time Setup
 
@@ -56,6 +56,8 @@ Create accounts for team members as needed:
 ```
 
 Account maintenance commands include `set-password`, `enable-user`, and `disable-user`. Disabling an account or resetting its password ends its existing sessions.
+
+See [`ADMIN_COMMANDS.md`](ADMIN_COMMANDS.md) for a concise account and API token administration guide.
 
 For a downstream system, create a read-only token:
 
@@ -128,14 +130,12 @@ Each job is immutable and has this layout:
   manifest.json
   source/original.docx
   complete/result.json
-  shards/sections/000001-<slug>.json
-  shards/size/part-0001.json
   assets/<sha256>.<extension>
 ```
 
-`complete/result.json` is the canonical ordered result. Section shards contain one FAQ section each. Size shards contain complete sections and target a maximum of 10 MiB; a single section larger than that remains intact and is marked `oversized: true`.
+`complete/result.json` is the canonical ordered result. Its root contains only `recordset`; each answer follows the `UNI_REPOS.CHATBOT_ANSWERS` shape and contains its `UNI_REPOS.USER_MANUAL_FAQ` question rows. IDs are sequential within the job. Version 2 packages do not contain section or size shards.
 
-The manifest lists every artifact with its UTF-8 byte size, SHA-256 checksum, and record count. Embedded DOCX images are extracted into `assets/` and referenced by relative path from answer HTML.
+The manifest lists every artifact with its byte size and SHA-256 checksum. Embedded DOCX images are deduplicated into `assets/` and referenced by relative path from answer HTML. Packages remain self-contained and do not permit inline or remote answer images.
 
 See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 
@@ -143,8 +143,8 @@ See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 
 1. An operator uploads a DOCX through the compiler GUI.
 2. The GUI returns a job ID and a portal link when publication completes.
-3. Any authenticated user can open the results catalog, filter jobs, inspect ordered sections, and download individual artifacts or the complete ZIP.
-4. Automated consumers use a read token and the `/api/v1` endpoints.
+3. Any authenticated user can open the results catalog, filter jobs, inspect ordered answers and questions, and download individual artifacts or the complete ZIP.
+4. Automated consumers use a read token and the catalog `/api/v1` endpoints plus the v2 recordset endpoints.
 5. Only administrators can delete jobs. Jobs are retained until explicitly deleted.
 
 ## CLI Export
@@ -152,7 +152,7 @@ See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 The converter can generate a local job package without the web interface:
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --gen-questions --lm-model qwen/qwen3-8b
+.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --product BANKBI --lang 2 --console 1 --sub-console 1 --answers-to OTH --gen-questions --lm-model qwen/qwen3-8b
 ```
 
 Omit `--gen-questions` to export headings and answers without generated alternatives.
@@ -174,5 +174,5 @@ Back up the complete directory configured by `RESULTS_STORAGE_DIR` while the ser
 - A result marked **Pending** is safely stored under `output/spool/`. Confirm the results service is reachable and `RESULTS_PUBLISH_TOKEN` is correct, then run another compilation to trigger retries.
 - Pending bundles can also be retried directly with `.\.venv\Scripts\python.exe retry_results.py`.
 - If portal login is unavailable, create or list accounts with `python -m results_service.cli`.
-- If console options do not load, verify `DB_DSN`, `DB_USER`, and `DB_PASS`; Oracle remains required for those lookup endpoints.
+- If product or console options do not load, validate `config/products.json` and check the compiler API health endpoint.
 - If AI alternatives fail, verify LM Studio is running and the selected model is loaded. The job still contains the original heading question.

@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from src.faq.splitter import split_into_faq_items
 from src.io.docx_to_html import convert_docx_to_html
+from src.products import ProductError, validate_selection
 from src.results.exporter import create_job_bundle, export_job
 from src.utils.files import ensure_dir, write_text
 
@@ -49,17 +50,14 @@ def build_parser():
     )
     p.add_argument("--limit", type=positive_int, default=None)
 
-    p.add_argument("--country", type=int, default=0)
-    p.add_argument("--inst", type=int, default=0)
-    p.add_argument("--lang", type=int, default=1)
-    p.add_argument("--console", type=int, default=0)
-    p.add_argument("--sub-console", type=int, default=0)
-    p.add_argument("--bank-map", default="")
+    p.add_argument("--product", choices=["BANKBI", "BPM"], default="BANKBI")
+    p.add_argument("--lang", type=int, default=2)
+    p.add_argument("--console", type=int, default=1)
+    p.add_argument("--sub-console", type=int, default=1)
     p.add_argument("--answers-to", choices=["AR", "OTH"], default="OTH")
 
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
     p.add_argument("--jobs-dir", default="output/jobs", help="Export jobs directory")
-    p.add_argument("--shard-size-mb", type=positive_int, default=10)
     return p
 
 
@@ -68,6 +66,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.qmin > args.qmax:
         parser.error("--qmin must be less than or equal to --qmax")
+    try:
+        validate_selection(args.product, args.console, args.sub_console)
+    except ProductError as exc:
+        parser.error(str(exc))
 
     log_level = getattr(logging, args.log.upper(), logging.INFO)
     log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -101,6 +103,8 @@ def main(argv=None):
     logger.info("Converted DOCX to HTML (%d characters)", len(html))
 
     items = split_into_faq_items(html)
+    for source_order, item in enumerate(items, 1):
+        item["source_order"] = source_order
     logger.info("Split document into %d FAQ items", len(items))
 
     if args.mode == "concat":
@@ -118,8 +122,9 @@ def main(argv=None):
             "heading": item["heading"],
             "level": item["level"],
             "alternatives": [],
+            "source_order": source_order,
         }
-        for item in items
+        for source_order, item in enumerate(items, 1)
     ]
     if args.gen_questions:
         from src.faq.questions import generate_questions_for_items
@@ -139,19 +144,24 @@ def main(argv=None):
             max_words=args.q_max_words,
             limit=args.limit,
         )
-        qrows[: len(generated_rows)] = generated_rows
+        for index, generated_row in enumerate(generated_rows):
+            if index >= len(qrows):
+                break
+            qrows[index] = {
+                **qrows[index],
+                **generated_row,
+                "source_order": index + 1,
+            }
 
     diagnostic = "\n".join(json.dumps(row, ensure_ascii=False) for row in qrows)
     write_text(q_out, diagnostic)
     logger.info("Wrote diagnostic questions to %s", q_out)
 
     metadata = {
-        "country": args.country,
-        "institution": args.inst,
-        "language": args.lang,
+        "product": args.product,
+        "lang": args.lang,
         "console": args.console,
         "subconsole": args.sub_console,
-        "bank_map": args.bank_map,
         "answers_to": args.answers_to,
         "processing_mode": args.mode,
         "generate_questions": args.gen_questions,
@@ -161,7 +171,6 @@ def main(argv=None):
         "question_max": args.qmax,
         "question_max_words": args.q_max_words,
         "question_limit": args.limit,
-        "shard_size_mb": args.shard_size_mb,
     }
     export_job(
         job_dir,
@@ -170,7 +179,6 @@ def main(argv=None):
         qrows,
         metadata,
         job_id,
-        args.shard_size_mb * 1024 * 1024,
     )
     bundle_path = create_job_bundle(job_dir)
 
