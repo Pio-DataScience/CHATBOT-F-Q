@@ -17,9 +17,11 @@ from fastapi.responses import JSONResponse
 
 from src.products import (
     ProductConfigError,
+    ProductDataSourceError,
     ProductDisabledError,
     ProductNotFoundError,
     ProductSelectionError,
+    get_consoles,
     get_product,
     get_subconsoles,
     list_products,
@@ -71,6 +73,9 @@ def _raise_product_http_error(exc: Exception) -> None:
         raise HTTPException(
             status_code=503, detail="Product configuration is unavailable"
         ) from exc
+    if isinstance(exc, ProductDataSourceError):
+        logger.error("Product options are unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if isinstance(exc, ProductNotFoundError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, ProductDisabledError):
@@ -86,6 +91,7 @@ def _product_option_state(product: dict) -> dict:
         "name": product["name"],
         "enabled": product["enabled"],
         "disabled_reason": product["disabled_reason"],
+        "options_source": product["options_source"]["type"],
     }
 
 
@@ -114,16 +120,19 @@ async def get_product_options():
 async def get_console_options(product: str):
     try:
         product_details = get_product(product)
-        consoles = [
-            {
+        consoles = []
+        for console in get_consoles(product):
+            option = {
                 "id": console["id"],
                 "desc_eng": console["desc_eng"],
                 "desc_nat": console["desc_nat"],
             }
-            for console in product_details["consoles"]
-        ]
+            for field in ("console_code", "utility_code"):
+                if field in console:
+                    option[field] = console[field]
+            consoles.append(option)
         return {"product": _product_option_state(product_details), "consoles": consoles}
-    except (ProductConfigError, ProductNotFoundError) as exc:
+    except (ProductConfigError, ProductDataSourceError, ProductNotFoundError) as exc:
         _raise_product_http_error(exc)
 
 
@@ -143,7 +152,12 @@ async def get_subconsole_options(product: str, console_id: int):
             "console_id": console_id,
             "subconsoles": subconsoles,
         }
-    except (ProductConfigError, ProductNotFoundError, ProductSelectionError) as exc:
+    except (
+        ProductConfigError,
+        ProductDataSourceError,
+        ProductNotFoundError,
+        ProductSelectionError,
+    ) as exc:
         _raise_product_http_error(exc)
 
 
@@ -173,6 +187,7 @@ async def compile_document(
             validate_selection(product, console_id, sub_console_id)
         except (
             ProductConfigError,
+            ProductDataSourceError,
             ProductNotFoundError,
             ProductDisabledError,
             ProductSelectionError,
@@ -328,11 +343,14 @@ async def compile_document(
 
 @app.get("/health")
 async def health_check():
-    """Verify that the compiler's static product configuration is usable."""
+    """Verify that configured product sources are usable."""
     try:
-        load_product_config()
+        config = load_product_config()
+        for product in config["products"]:
+            if product["enabled"] and product["options_source"]["type"] == "oracle":
+                get_consoles(product["id"])
         return {"status": "healthy", "compiler": "ready"}
-    except ProductConfigError as exc:
+    except (ProductConfigError, ProductDataSourceError) as exc:
         return JSONResponse(
             status_code=503,
             content={

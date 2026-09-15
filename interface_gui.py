@@ -129,7 +129,12 @@ def main():
                 st.error("No console options are available for this product")
             else:
                 console_options = {
-                    f"{item['id']} - {item.get('desc_eng', 'N/A')}": item["id"]
+                    (
+                        f"{item['id']} ({item['console_code']}:{item['utility_code']}) - "
+                        f"{item.get('desc_eng', 'N/A')}"
+                        if item.get("console_code") is not None
+                        else f"{item['id']} - {item.get('desc_eng', 'N/A')}"
+                    ): item["id"]
                     for item in consoles
                 }
                 console_label = st.selectbox(

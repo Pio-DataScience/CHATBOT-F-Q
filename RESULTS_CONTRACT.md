@@ -75,7 +75,25 @@ Contract guarantees:
 - `QUESTION_TEXT` is at most 1000 characters.
 - Answer image sources are declared relative assets such as `assets/<sha256>.png`. Inline data and remote image URLs are not valid in v2 packages.
 
-Supported product values are `BANKBI` and `BPM`. BANKBI compilation is enabled. BPM remains represented in the contract but is disabled in `config/products.json` until its console mappings are configured.
+Supported product values are `BANKBI` and `BPM`. Both products are enabled and validate their console relationships against their configured Oracle tables before compilation.
+
+For Oracle-backed BANKBI options, `CONSOLE_CODE` is the numeric encoding of the `PIO_UTILITIES` composite key:
+
+```text
+CONSOLE_CODE = PIO_UTILITIES.CONSOLE_CODE * 1000 + PIO_UTILITIES.UTILITIY_CODE
+SUB_CONSOLE_CODE = PIO_SUB_UTILITIES.SUB_UTILITIY_CODE
+```
+
+The original PIO values are also retained in manifest metadata as `pio_console_code`, `pio_utility_code`, and `pio_sub_utility_code`.
+
+For BPM, the table IDs map directly to result dimensions:
+
+```text
+CONSOLE_CODE = PIO_CONSOLE.ID
+SUB_CONSOLE_CODE = PIO_SUB_CONSOLE.ID
+```
+
+When a BPM console has no `PIO_SUB_CONSOLE` rows, the selected and exported `SUB_CONSOLE_CODE` is `0`.
 
 ## Manifest
 

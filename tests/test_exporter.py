@@ -225,7 +225,13 @@ class ExporterTests(unittest.TestCase):
             )
 
     def test_ar_answer_column_and_bpm_product(self):
-        metadata = self.metadata | {"product": "BPM", "answers_to": "AR", "lang": 1}
+        metadata = self.metadata | {
+            "product": "BPM",
+            "console": 1,
+            "subconsole": 1,
+            "answers_to": "AR",
+            "lang": 1,
+        }
         item = self.item(answer="<p>إجابة</p>")
         answer = export_job(
             self.root / "arabic", self.source, [item], [self.row(item)], metadata, "arabic"
@@ -233,7 +239,11 @@ class ExporterTests(unittest.TestCase):
         self.assertIn("إجابة", answer["ANSWER_TEXT_AR"])
         self.assertIsNone(answer["ANSWER_TEXT_OTH"])
         self.assertEqual(answer["PRODUCT"], "BPM")
+        self.assertEqual(answer["CONSOLE_CODE"], 1)
+        self.assertEqual(answer["SUB_CONSOLE_CODE"], 1)
         self.assertEqual(answer["questions"][0]["PRODUCT"], "BPM")
+        self.assertEqual(answer["questions"][0]["CONSOLE_CODE"], 1)
+        self.assertEqual(answer["questions"][0]["SUB_CONSOLE_CODE"], 1)
 
     def test_rows_require_exact_positional_alignment_and_optional_source_order(self):
         first = self.item("same", "First", 2)

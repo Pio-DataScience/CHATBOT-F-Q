@@ -1,15 +1,23 @@
-"""Validated static product and console configuration."""
+"""Validated product configuration with file or Oracle-backed options."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
+
+from src.db.product_options import (
+    ProductOptionsError,
+    fetch_oracle_consoles,
+    fetch_oracle_subconsoles,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PRODUCTS_CONFIG_PATH = PROJECT_ROOT / "config" / "products.json"
 ALLOWED_PRODUCT_IDS = frozenset({"BANKBI", "BPM"})
+_ORACLE_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_$#]{0,127}$")
 
 
 class ProductError(ValueError):
@@ -32,6 +40,10 @@ class ProductSelectionError(ProductError):
     """Raised when console ownership or selection is invalid."""
 
 
+class ProductDataSourceError(ProductError):
+    """Raised when configured product options cannot be loaded."""
+
+
 def _require_nonempty_string(value: Any, location: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ProductConfigError(f"{location} must be a non-empty string")
@@ -46,8 +58,8 @@ def validate_product_config(config: Any) -> dict[str, Any]:
     """Validate and return a product configuration document."""
     if not isinstance(config, dict):
         raise ProductConfigError("product configuration must be an object")
-    if type(config.get("version")) is not int or config["version"] != 1:
-        raise ProductConfigError("product configuration version must be 1")
+    if type(config.get("version")) is not int or config["version"] != 3:
+        raise ProductConfigError("product configuration version must be 3")
 
     products = config.get("products")
     if not isinstance(products, list) or not products:
@@ -80,9 +92,69 @@ def validate_product_config(config: Any) -> dict[str, Any]:
         else:
             _require_nonempty_string(disabled_reason, f"{location}.disabled_reason")
 
+        source = product.get("options_source")
+        if not isinstance(source, dict):
+            raise ProductConfigError(f"{location}.options_source must be an object")
+        source_type = source.get("type")
+        if source_type == "file":
+            if set(source) != {"type"}:
+                raise ProductConfigError(
+                    f"{location}.options_source contains unsupported file settings"
+                )
+        elif source_type == "oracle":
+            common_source_fields = {
+                "type",
+                "adapter",
+                "schema",
+                "console_table",
+                "subconsole_table",
+            }
+            adapter = source.get("adapter")
+            if adapter == "pio_utilities":
+                expected_source_fields = common_source_fields | {
+                    "console_code_multiplier"
+                }
+            elif adapter == "pio_console":
+                expected_source_fields = common_source_fields
+            else:
+                raise ProductConfigError(
+                    f"{location}.options_source.adapter must be pio_utilities or pio_console"
+                )
+            if set(source) != expected_source_fields:
+                raise ProductConfigError(
+                    f"{location}.options_source must contain exactly: "
+                    + ", ".join(sorted(expected_source_fields))
+                )
+            for field in ("schema", "console_table", "subconsole_table"):
+                value = source.get(field)
+                if not isinstance(value, str) or not _ORACLE_IDENTIFIER_RE.fullmatch(
+                    value
+                ):
+                    raise ProductConfigError(
+                        f"{location}.options_source.{field} must be an uppercase Oracle identifier"
+                    )
+            if adapter == "pio_utilities":
+                multiplier = source.get("console_code_multiplier")
+                if (
+                    not isinstance(multiplier, int)
+                    or isinstance(multiplier, bool)
+                    or multiplier < 2
+                ):
+                    raise ProductConfigError(
+                        f"{location}.options_source.console_code_multiplier must be an integer greater than 1"
+                    )
+        else:
+            raise ProductConfigError(
+                f"{location}.options_source.type must be file or oracle"
+            )
+
         consoles = product.get("consoles")
         if not isinstance(consoles, list):
             raise ProductConfigError(f"{location}.consoles must be a list")
+        if source_type == "oracle" and consoles:
+            raise ProductConfigError(
+                f"database-backed product {product_id} cannot contain file console values"
+            )
         if not enabled and consoles:
             raise ProductConfigError(f"disabled product {product_id} cannot own consoles")
 
@@ -160,6 +232,7 @@ def list_products(path: str | Path | None = None) -> list[dict[str, Any]]:
             "name": product["name"],
             "enabled": product["enabled"],
             "disabled_reason": product.get("disabled_reason"),
+            "options_source": product["options_source"]["type"],
         }
         for product in products
     ]
@@ -184,7 +257,7 @@ def get_product_details(
 
 def get_consoles(product_id: str, path: str | Path | None = None) -> list[dict]:
     """Return console options for a product."""
-    return get_product(product_id, path)["consoles"]
+    return _consoles_for_product(get_product(product_id, path))
 
 
 def get_subconsoles(
@@ -194,12 +267,46 @@ def get_subconsoles(
     if not isinstance(console_id, int) or isinstance(console_id, bool):
         raise ProductSelectionError("console id must be an integer")
     product = get_product(product_id, path)
-    for console in product["consoles"]:
-        if console["id"] == console_id:
-            return console["subconsoles"]
-    raise ProductSelectionError(
-        f"console {console_id} does not belong to product {product_id}"
+    console = next(
+        (item for item in _consoles_for_product(product) if item["id"] == console_id),
+        None,
     )
+    if console is None:
+        raise ProductSelectionError(
+            f"console {console_id} does not belong to product {product_id}"
+        )
+    return _subconsoles_for_product(product, console_id, console)
+
+
+def _consoles_for_product(product: dict[str, Any]) -> list[dict[str, Any]]:
+    source = product["options_source"]
+    if source["type"] == "file":
+        return product["consoles"]
+    try:
+        consoles = fetch_oracle_consoles(source)
+    except ProductOptionsError as exc:
+        raise ProductDataSourceError(
+            f"{product['id']} console options are unavailable"
+        ) from exc
+    if not consoles:
+        raise ProductDataSourceError(
+            f"{product['id']} has no database console options"
+        )
+    return consoles
+
+
+def _subconsoles_for_product(
+    product: dict[str, Any], console_id: int, console: dict[str, Any]
+) -> list[dict[str, Any]]:
+    source = product["options_source"]
+    if source["type"] == "file":
+        return console["subconsoles"]
+    try:
+        return fetch_oracle_subconsoles(source, console_id)
+    except ProductOptionsError as exc:
+        raise ProductDataSourceError(
+            f"{product['id']} sub-console options are unavailable"
+        ) from exc
 
 
 def validate_selection(
@@ -220,14 +327,15 @@ def validate_selection(
         )
 
     console = next(
-        (item for item in product["consoles"] if item["id"] == console_id), None
+        (item for item in _consoles_for_product(product) if item["id"] == console_id),
+        None,
     )
     if console is None:
         raise ProductSelectionError(
             f"console {console_id} does not belong to product {product_id}"
         )
 
-    subconsoles = console["subconsoles"]
+    subconsoles = _subconsoles_for_product(product, console_id, console)
     if not subconsoles and subconsole_id == 0:
         subconsole = None
     else:

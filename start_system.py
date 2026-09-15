@@ -58,7 +58,7 @@ def _lan_ip() -> str:
 def _check_dependencies() -> None:
     missing = [
         module
-        for module in ("argon2", "fastapi", "mammoth", "streamlit", "uvicorn")
+        for module in ("argon2", "fastapi", "mammoth", "oracledb", "streamlit", "uvicorn")
         if importlib.util.find_spec(module) is None
     ]
     if missing:

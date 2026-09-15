@@ -52,8 +52,8 @@ def build_parser():
 
     p.add_argument("--product", choices=["BANKBI", "BPM"], default="BANKBI")
     p.add_argument("--lang", type=int, default=2)
-    p.add_argument("--console", type=int, default=1)
-    p.add_argument("--sub-console", type=int, default=1)
+    p.add_argument("--console", type=int, required=True)
+    p.add_argument("--sub-console", type=int, required=True)
     p.add_argument("--answers-to", choices=["AR", "OTH"], default="OTH")
 
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
@@ -67,7 +67,7 @@ def main(argv=None):
     if args.qmin > args.qmax:
         parser.error("--qmin must be less than or equal to --qmax")
     try:
-        validate_selection(args.product, args.console, args.sub_console)
+        selection = validate_selection(args.product, args.console, args.sub_console)
     except ProductError as exc:
         parser.error(str(exc))
 
@@ -172,6 +172,14 @@ def main(argv=None):
         "question_max_words": args.q_max_words,
         "question_limit": args.limit,
     }
+    if "console_code" in selection["console"]:
+        metadata.update(
+            {
+                "pio_console_code": selection["console"]["console_code"],
+                "pio_utility_code": selection["console"]["utility_code"],
+                "pio_sub_utility_code": args.sub_console,
+            }
+        )
     export_job(
         job_dir,
         docx_path,

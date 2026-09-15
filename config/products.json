@@ -1,146 +1,33 @@
 {
-  "version": 1,
+  "version": 3,
   "products": [
     {
       "id": "BANKBI",
       "name": "BANKBI",
       "enabled": true,
       "disabled_reason": null,
-      "consoles": [
-        {
-          "id": 1,
-          "desc_eng": "Collection & Remdial Suite",
-          "desc_nat": "إدارة التحصيل و معالجة الإتمان",
-          "subconsoles": [
-            {
-              "id": 1,
-              "console_id": 1,
-              "desc_eng": "Collection Retail",
-              "desc_nat": "إدارة التحصيل للأفراد"
-            },
-            {
-              "id": 2,
-              "console_id": 1,
-              "desc_eng": "Collection Corporate",
-              "desc_nat": "إدارة التحصيل للشركات"
-            },
-            {
-              "id": 3,
-              "console_id": 1,
-              "desc_eng": "Remedial",
-              "desc_nat": "إدارة معالجة الإئتمان"
-            }
-          ]
-        },
-        {
-          "id": 2,
-          "desc_eng": "Legal",
-          "desc_nat": "الدائرة القانونية",
-          "subconsoles": [
-            {
-              "id": 4,
-              "console_id": 2,
-              "desc_eng": "Legal",
-              "desc_nat": "الدائرة القانونية"
-            }
-          ]
-        },
-        {
-          "id": 3,
-          "desc_eng": "KYC & Account opening",
-          "desc_nat": "فتح الحسابات و اعرف عميلك",
-          "subconsoles": [
-            {
-              "id": 6,
-              "console_id": 3,
-              "desc_eng": "KYC & Account opening",
-              "desc_nat": "فتح الحسابات و اعرف عميلك"
-            },
-            {
-              "id": 9,
-              "console_id": 3,
-              "desc_eng": "Administration",
-              "desc_nat": "الإدارة"
-            }
-          ]
-        },
-        {
-          "id": 4,
-          "desc_eng": "Customer service management",
-          "desc_nat": "إدارة خدمة العملاء",
-          "subconsoles": [
-            {
-              "id": 7,
-              "console_id": 4,
-              "desc_eng": "Customer service management",
-              "desc_nat": "إدارة خدمة العملاء"
-            }
-          ]
-        },
-        {
-          "id": 5,
-          "desc_eng": "Cheques Managment System",
-          "desc_nat": " ادارة الشيكات و الكمبيالات",
-          "subconsoles": [
-            {
-              "id": 8,
-              "console_id": 5,
-              "desc_eng": "Administration",
-              "desc_nat": " ادارة الشيكات و الكمبيالات"
-            },
-            {
-              "id": 700,
-              "console_id": 5,
-              "desc_eng": "Cheques Managment System",
-              "desc_nat": "نظام ادارة الشيكات و الكمبيالات"
-            }
-          ]
-        },
-        {
-          "id": 6,
-          "desc_eng": "Cheques Managment",
-          "desc_nat": "نظام ادارة الشيكات و الكمبيالات",
-          "subconsoles": []
-        },
-        {
-          "id": 7,
-          "desc_eng": "Forms Builder Studio",
-          "desc_nat": "استوديو إنشاء النماذج",
-          "subconsoles": [
-            {
-              "id": 10,
-              "console_id": 7,
-              "desc_eng": "Forms Builder Studio",
-              "desc_nat": "استوديو إنشاء النماذج"
-            },
-            {
-              "id": 11,
-              "console_id": 7,
-              "desc_eng": "Administration",
-              "desc_nat": "الإدارة"
-            }
-          ]
-        },
-        {
-          "id": 8,
-          "desc_eng": "Audit",
-          "desc_nat": "Audit",
-          "subconsoles": [
-            {
-              "id": 12,
-              "console_id": 8,
-              "desc_eng": "Audit",
-              "desc_nat": "Audit"
-            }
-          ]
-        }
-      ]
+      "options_source": {
+        "type": "oracle",
+        "adapter": "pio_utilities",
+        "schema": "BI_DWH",
+        "console_table": "PIO_UTILITIES",
+        "subconsole_table": "PIO_SUB_UTILITIES",
+        "console_code_multiplier": 1000
+      },
+      "consoles": []
     },
     {
       "id": "BPM",
       "name": "BPM",
-      "enabled": false,
-      "disabled_reason": "BPM compilation is not available yet.",
+      "enabled": true,
+      "disabled_reason": null,
+      "options_source": {
+        "type": "oracle",
+        "adapter": "pio_console",
+        "schema": "UNI_REPOS",
+        "console_table": "PIO_CONSOLE",
+        "subconsole_table": "PIO_SUB_CONSOLE"
+      },
       "consoles": []
     }
   ]

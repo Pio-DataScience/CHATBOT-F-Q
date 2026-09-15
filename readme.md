@@ -1,12 +1,13 @@
 # FAQ Document Processing System
 
-This system converts DOCX manuals into versioned JSON result packages. Each document becomes an isolated job that can be viewed and downloaded from an authenticated internal results portal. Product, console, and sub-console ownership is defined in `config/products.json`; the compiler does not require Oracle.
+This system converts DOCX manuals into versioned JSON result packages. Each document becomes an isolated job that can be viewed and downloaded from an authenticated internal results portal. `config/products.json` defines whether each product loads console options from Oracle or from the file. BANKBI and BPM both use product-specific Oracle adapters.
 
 ## Architecture
 
 ```text
 Streamlit GUI :8501
     -> Compiler API :8000
+        -> BANKBI console lookups in Oracle BI_DWH
         -> DOCX conversion and optional LM Studio generation :1234
         -> database-shaped complete JSON, deduplicated assets, source DOCX
         -> authenticated publication
@@ -26,7 +27,7 @@ python -m pip install -r requirements.txt
 Copy-Item .env.template .env
 ```
 
-Update `.env` with the LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
+Update `.env` with the read-only Oracle credentials, LM Studio settings, results URLs, and the publisher token described below. Never commit `.env`.
 
 ## First-Time Setup
 
@@ -94,6 +95,20 @@ Local endpoints:
 
 LM Studio is required only when AI question generation is selected. Its OpenAI-compatible API defaults to `http://localhost:1234/v1`.
 
+## Product Options
+
+Product option ownership is configured in `config/products.json` through each product's `options_source`.
+
+- BANKBI uses `BI_DWH.PIO_UTILITIES` and `BI_DWH.PIO_SUB_UTILITIES` through the `pio_utilities` Oracle adapter.
+- BPM uses `UNI_REPOS.PIO_CONSOLE` and `UNI_REPOS.PIO_SUB_CONSOLE` through the `pio_console` Oracle adapter.
+- Oracle credentials are read from `DB_DSN`, `DB_USER`, and `DB_PASS` in `.env` and are never stored in `products.json`.
+
+For BANKBI, `PIO_UTILITIES` has the composite key `(CONSOLE_CODE, UTILITIY_CODE)`. The compiler converts it into one integer using `CONSOLE_CODE * 1000 + UTILITIY_CODE`. For example, database key `(2,2)` is compiler console `2002`. The selected `SUB_UTILITIY_CODE` is exported directly as `SUB_CONSOLE_CODE`.
+
+For BPM, `PIO_CONSOLE.ID` is exported directly as `CONSOLE_CODE` and `PIO_SUB_CONSOLE.ID` is exported directly as `SUB_CONSOLE_CODE`. BPM console `6` currently has no sub-console rows and therefore uses `SUB_CONSOLE_CODE=0`.
+
+Database-backed option loading and compilation fail closed when Oracle is unavailable or when a selected relationship no longer exists. There is no static fallback.
+
 ## Running On The Network
 
 From CMD:
@@ -152,7 +167,7 @@ See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 The converter can generate a local job package without the web interface:
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --product BANKBI --lang 2 --console 1 --sub-console 1 --answers-to OTH --gen-questions --lm-model qwen/qwen3-8b
+.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\manual --jobs-dir output\jobs --product BANKBI --lang 2 --console 2002 --sub-console 32 --answers-to OTH --gen-questions --lm-model qwen/qwen3-8b
 ```
 
 Omit `--gen-questions` to export headings and answers without generated alternatives.
@@ -174,5 +189,5 @@ Back up the complete directory configured by `RESULTS_STORAGE_DIR` while the ser
 - A result marked **Pending** is safely stored under `output/spool/`. Confirm the results service is reachable and `RESULTS_PUBLISH_TOKEN` is correct, then run another compilation to trigger retries.
 - Pending bundles can also be retried directly with `.\.venv\Scripts\python.exe retry_results.py`.
 - If portal login is unavailable, create or list accounts with `python -m results_service.cli`.
-- If product or console options do not load, validate `config/products.json` and check the compiler API health endpoint.
+- If product console options do not load, validate `config/products.json`, verify `DB_DSN`, `DB_USER`, and `DB_PASS`, and confirm that the Oracle user can read the configured tables.
 - If AI alternatives fail, verify LM Studio is running and the selected model is loaded. The job still contains the original heading question.

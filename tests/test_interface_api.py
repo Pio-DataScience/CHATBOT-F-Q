@@ -2,19 +2,111 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 import interface_api
+import src.products as products_module
+from src.db.product_options import ProductOptionsError
 
 
 FORM = {
     "product": "BANKBI",
-    "console_id": "1",
-    "sub_console_id": "2",
+    "console_id": "2002",
+    "sub_console_id": "32",
     "lang": "2",
     "answers_to": "OTH",
     "gen_questions": "false",
 }
+
+
+@pytest.fixture(autouse=True)
+def oracle_product_options(monkeypatch):
+    bankbi_consoles = [
+        {
+            "id": 1002,
+            "console_code": 1,
+            "utility_code": 2,
+            "desc_eng": "ETL Management Center",
+            "desc_nat": "ETL",
+        },
+        {
+            "id": 2002,
+            "console_code": 2,
+            "utility_code": 2,
+            "desc_eng": "Engines Utilities",
+            "desc_nat": "Engines",
+        },
+    ]
+    bankbi_subconsoles = {
+        1002: [
+            {
+                "id": 3,
+                "console_id": 1002,
+                "console_code": 1,
+                "utility_code": 2,
+                "desc_eng": "Scheduling",
+                "desc_nat": "Scheduling",
+            }
+        ],
+        2002: [
+            {
+                "id": 32,
+                "console_id": 2002,
+                "console_code": 2,
+                "utility_code": 2,
+                "desc_eng": "Risk Appetite",
+                "desc_nat": "Risk Appetite",
+            }
+        ],
+    }
+    bpm_consoles = [
+        {
+            "id": 1,
+            "desc_eng": "Collection Suite",
+            "desc_nat": "Collection Suite",
+        },
+        {
+            "id": 6,
+            "desc_eng": "Cheques Management",
+            "desc_nat": "Cheques Management",
+        },
+    ]
+    bpm_subconsoles = {
+        1: [
+            {
+                "id": 3,
+                "console_id": 1,
+                "desc_eng": "Remedial",
+                "desc_nat": "Remedial",
+            }
+        ],
+        6: [],
+    }
+    monkeypatch.setattr(
+        products_module,
+        "fetch_oracle_consoles",
+        lambda source: [
+            dict(item)
+            for item in (
+                bankbi_consoles
+                if source["adapter"] == "pio_utilities"
+                else bpm_consoles
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        products_module,
+        "fetch_oracle_subconsoles",
+        lambda source, console_id: [
+            dict(item)
+            for item in (
+                bankbi_subconsoles
+                if source["adapter"] == "pio_utilities"
+                else bpm_subconsoles
+            ).get(console_id, [])
+        ],
+    )
 
 
 def _successful_subprocess(command, **_kwargs):
@@ -29,10 +121,10 @@ def _successful_subprocess(command, **_kwargs):
     return SimpleNamespace(returncode=0)
 
 
-def _compile(client):
+def _compile(client, form=FORM):
     return client.post(
         "/compile",
-        data=FORM,
+        data=form,
         files={"file": ("manual.docx", b"PK\x03\x04source", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
     )
 
@@ -41,32 +133,47 @@ def test_static_product_console_and_subconsole_options():
     with TestClient(interface_api.app) as client:
         products_response = client.get("/options/product")
         consoles_response = client.get("/options/console/BANKBI")
-        subconsoles_response = client.get("/options/subconsole/BANKBI/3")
+        subconsoles_response = client.get("/options/subconsole/BANKBI/2002")
         bpm_response = client.get("/options/console/BPM")
+        bpm_subconsoles = client.get("/options/subconsole/BPM/1")
+        bpm_without_subconsoles = client.get("/options/subconsole/BPM/6")
         health_response = client.get("/health")
 
     assert products_response.status_code == 200
     products = {item["id"]: item for item in products_response.json()["products"]}
     assert products["BANKBI"]["enabled"] is True
-    assert products["BPM"]["enabled"] is False
-    assert products["BPM"]["disabled_reason"]
-    assert [item["id"] for item in consoles_response.json()["consoles"]] == list(
-        range(1, 9)
-    )
-    assert [item["id"] for item in subconsoles_response.json()["subconsoles"]] == [
-        6,
-        9,
+    assert products["BANKBI"]["options_source"] == "oracle"
+    assert products["BPM"]["enabled"] is True
+    assert products["BPM"]["disabled_reason"] is None
+    assert [item["id"] for item in consoles_response.json()["consoles"]] == [
+        1002,
+        2002,
     ]
-    assert bpm_response.json()["product"]["enabled"] is False
-    assert bpm_response.json()["consoles"] == []
+    assert consoles_response.json()["consoles"][1]["console_code"] == 2
+    assert consoles_response.json()["consoles"][1]["utility_code"] == 2
+    assert [item["id"] for item in subconsoles_response.json()["subconsoles"]] == [32]
+    assert bpm_response.json()["product"]["enabled"] is True
+    assert [item["id"] for item in bpm_response.json()["consoles"]] == [1, 6]
+    assert "console_code" not in bpm_response.json()["consoles"][0]
+    assert [item["id"] for item in bpm_subconsoles.json()["subconsoles"]] == [3]
+    assert bpm_without_subconsoles.json()["subconsoles"] == []
     assert health_response.json() == {"status": "healthy", "compiler": "ready"}
 
 
-def test_compile_rejects_disabled_unknown_and_mismatched_product_selections():
+def test_compile_rejects_unknown_and_mismatched_product_selections():
     cases = [
-        ({**FORM, "product": "BPM"}, 409, "not available"),
         ({**FORM, "product": "OTHER"}, 404, "unknown product"),
-        ({**FORM, "sub_console_id": "4"}, 400, "does not belong"),
+        ({**FORM, "sub_console_id": "3"}, 400, "does not belong"),
+        (
+            {
+                **FORM,
+                "product": "BPM",
+                "console_id": "1",
+                "sub_console_id": "0",
+            },
+            400,
+            "does not belong",
+        ),
     ]
     with (
         patch("interface_api.subprocess.run") as run,
@@ -81,6 +188,31 @@ def test_compile_rejects_disabled_unknown_and_mismatched_product_selections():
             assert response.status_code == status_code
             assert detail in response.json()["detail"]
 
+    run.assert_not_called()
+
+
+def test_bankbi_options_health_and_compile_fail_closed_when_oracle_is_unavailable(
+    monkeypatch,
+):
+    def unavailable(_source):
+        raise ProductOptionsError("database unavailable")
+
+    monkeypatch.setattr(products_module, "fetch_oracle_consoles", unavailable)
+    with (
+        patch("interface_api.subprocess.run") as run,
+        TestClient(interface_api.app) as client,
+    ):
+        products = client.get("/options/product")
+        consoles = client.get("/options/console/BANKBI")
+        health = client.get("/health")
+        compile_response = _compile(client)
+
+    assert products.status_code == 200
+    assert consoles.status_code == 503
+    assert consoles.json()["detail"] == "BANKBI console options are unavailable"
+    assert health.status_code == 503
+    assert health.json()["status"] == "unhealthy"
+    assert compile_response.status_code == 503
     run.assert_not_called()
 
 
@@ -109,6 +241,8 @@ def test_compile_publishes_and_cleans_local_job(tmp_path, monkeypatch):
     assert body["portal_url"] == f"http://results.example/results/{body['job_id']}"
     command = commands[0]
     assert command[command.index("--product") + 1] == "BANKBI"
+    assert command[command.index("--console") + 1] == "2002"
+    assert command[command.index("--sub-console") + 1] == "32"
     assert "--country" not in command
     assert "--inst" not in command
     assert "--bank-map" not in command
@@ -116,6 +250,36 @@ def test_compile_publishes_and_cleans_local_job(tmp_path, monkeypatch):
     assert not (tmp_path / "output" / "work" / body["job_id"]).exists()
     assert not (tmp_path / "output" / "jobs" / body["job_id"]).exists()
     assert not (tmp_path / "output" / "jobs" / f"{body['job_id']}.zip").exists()
+
+
+def test_compile_accepts_bpm_direct_console_and_zero_subconsole(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    commands = []
+
+    def successful_subprocess(command, **kwargs):
+        commands.append(command)
+        return _successful_subprocess(command, **kwargs)
+
+    form = {
+        **FORM,
+        "product": "BPM",
+        "console_id": "6",
+        "sub_console_id": "0",
+    }
+    with (
+        patch("interface_api.subprocess.run", side_effect=successful_subprocess),
+        TestClient(interface_api.app) as client,
+    ):
+        response = _compile(client, form)
+
+    assert response.status_code == 200
+    command = commands[0]
+    assert command[command.index("--product") + 1] == "BPM"
+    assert command[command.index("--console") + 1] == "6"
+    assert command[command.index("--sub-console") + 1] == "0"
 
 
 def test_compile_without_token_spools_then_cleans_export(tmp_path, monkeypatch):
