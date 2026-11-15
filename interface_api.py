@@ -34,6 +34,7 @@ from src.results.publisher import (
     retry_spool,
     spool_bundle,
 )
+from src.results.pio import pio_options
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -170,6 +171,15 @@ async def compile_document(
     lang: int = Form(...),
     answers_to: str = Form(...),
     image_mode: str = Form(default="assets"),
+    output_format: str = Form(default="v2"),
+    package_database: str = Form(default="oracle"),
+    package_name: str | None = Form(default=None),
+    package_version: str | None = Form(default=None),
+    created_by: str | None = Form(default=None),
+    country_code: int | None = Form(default=None),
+    inst_code: int | None = Form(default=None),
+    bank_map_code: str | None = Form(default=None),
+    intent_status: str = Form(default="ACTIVE"),
     gen_questions: bool = Form(default=False),
     lm_base: str = Form(default="http://localhost:1234/v1"),
     lm_model: str = Form(default=""),
@@ -208,6 +218,23 @@ async def compile_document(
             raise HTTPException(
                 status_code=400, detail="image_mode must be assets or base64"
             )
+        if output_format not in {"v2", "pio"}:
+            raise HTTPException(status_code=400, detail="output_format must be v2 or pio")
+        options = None
+        if output_format == "pio":
+            try:
+                options = pio_options(
+                    filename=safe_filename, package_name=package_name,
+                    package_version=package_version, created_by=created_by,
+                    package_database=package_database, country_code=country_code,
+                    inst_code=inst_code, bank_map_code=bank_map_code,
+                    intent_status=intent_status,
+                )
+                if (lang, answers_to) not in ((1, "AR"), (2, "OTH")):
+                    raise ValueError("PIO language/answer target must be 1/AR or 2/OTH")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            image_mode = "assets"
 
         job_id = uuid.uuid4().hex
         temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
@@ -265,6 +292,19 @@ async def compile_document(
         ]
         if gen_questions:
             command.append("--gen-questions")
+        command.extend(["--output-format", output_format])
+        if options is not None:
+            for flag, value in (
+                ("--package-name", options["name"]),
+                ("--package-version", options["version"]),
+                ("--created-by", options["created_by"]),
+                ("--package-database", options["source"]["database"]),
+                ("--country-code", options["source"]["country_code"]),
+                ("--inst-code", options["source"]["inst_code"]),
+                ("--bank-map-code", options["source"]["bank_map_code"]),
+                ("--intent-status", options["intent_status"]),
+            ):
+                command.extend([flag, str(value)])
 
         logger.info("Starting compilation for job %s", job_id)
         result = subprocess.run(command, cwd=PROJECT_ROOT, timeout=3600)
@@ -321,6 +361,7 @@ async def compile_document(
             "job_id": job_id,
             "publication_status": publication_status,
             "image_mode": image_mode,
+            "output_format": output_format,
         }
         if publication_status == "published":
             response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"

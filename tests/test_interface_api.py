@@ -129,6 +129,47 @@ def _compile(client, form=FORM):
     )
 
 
+@pytest.mark.parametrize("database,status", [("oracle", "ACTIVE"), ("sql_server", "DRAFT"), ("oracle", "INACTIVE")])
+def test_compile_pio_options_and_forced_binary_assets(tmp_path, monkeypatch, database, status):
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    form = FORM | {
+        "output_format": "pio", "image_mode": "base64",
+        "package_database": database, "created_by": "Test author",
+        "country_code": "400", "inst_code": "1", "bank_map_code": "CAP",
+    }
+    if status != "ACTIVE":
+        form["intent_status"] = status
+    with patch("interface_api.subprocess.run", side_effect=_successful_subprocess) as run:
+        with TestClient(interface_api.app) as client:
+            response = _compile(client, form)
+    assert response.status_code == 200
+    assert response.json()["image_mode"] == "assets"
+    assert response.json()["output_format"] == "pio"
+    command = run.call_args.args[0]
+    for flag, expected in (
+        ("--output-format", "pio"), ("--image-mode", "assets"),
+        ("--package-database", database), ("--intent-status", status),
+        ("--package-name", "manual"), ("--created-by", "Test author"),
+        ("--country-code", "400"), ("--inst-code", "1"), ("--bank-map-code", "CAP"),
+    ):
+        assert command[command.index(flag) + 1] == expected
+
+
+@pytest.mark.parametrize("change", [
+    {"created_by": ""}, {"country_code": ""}, {"inst_code": "-1"},
+    {"bank_map_code": ""}, {"package_database": "unknown"}, {"intent_status": "unknown"},
+    {"lang": "1", "answers_to": "OTH"}, {"output_format": "unknown"},
+])
+def test_compile_pio_rejects_invalid_metadata_before_subprocess(change):
+    form = FORM | {"output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"} | change
+    with patch("interface_api.subprocess.run") as run:
+        with TestClient(interface_api.app) as client:
+            response = _compile(client, form)
+    assert response.status_code in (400, 422)
+    run.assert_not_called()
+
+
 def test_static_product_console_and_subconsole_options():
     with TestClient(interface_api.app) as client:
         products_response = client.get("/options/product")

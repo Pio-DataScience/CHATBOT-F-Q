@@ -440,7 +440,7 @@ def create_job_bundle(job_dir: Path) -> Path:
         raise FileNotFoundError(f"job manifest does not exist: {manifest_path}")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        job_id = manifest["job_id"]
+        job_id = manifest["package_id"] if manifest.get("format") == "pio-chatbot-faq" else manifest["job_id"]
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError("job manifest does not contain a valid job_id") from exc
     _validate_job_id(job_id)

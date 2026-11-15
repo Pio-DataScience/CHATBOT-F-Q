@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import zipfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -16,10 +17,35 @@ from results_service import create_app
 from results_service.database import Database, utc_now
 from results_service.security import hash_opaque_token, hash_password
 from src.results import create_job_bundle, export_job
+from src.results.pio import export_pio_job, pio_options
 
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _pio_package(tmp_path, *, database="oracle", status="ACTIVE", mutate_manifest=None, mutate_intents=None):
+    job_id = uuid.uuid4().hex
+    source = tmp_path / "pio-source.docx"
+    source.write_bytes(b"PK-example-docx")
+    image = b"\x89PNG\r\n\x1a\npio-image"
+    uri = "data:image/png;base64," + base64.b64encode(image).decode()
+    item = {"slug": "topic", "heading": "Example topic", "level": 2, "fragment_html": f'<div class="faq-a"><p>Useful answer</p><img src="{uri}"></div>'}
+    row = {"slug": "topic", "heading": "Example topic", "level": 2, "alternatives": ["How does it work?"]}
+    options = pio_options(filename=source.name, created_by="Author", country_code=400, inst_code=1, bank_map_code="CAP", package_database=database, intent_status=status)
+    root = tmp_path / job_id
+    export_pio_job(root, source, [item], [row], {"console": 6, "subconsole": 0, "lang": 2}, job_id, options)
+    manifest = json.loads((root / "manifest.json").read_text("utf-8"))
+    if mutate_intents:
+        intents = [json.loads(line) for line in (root / "intents.jsonl").read_text("utf-8").splitlines()]
+        mutate_intents(intents)
+        data = ("\n".join(json.dumps(i) for i in intents) + "\n").encode()
+        (root / "intents.jsonl").write_bytes(data)
+        manifest["files"]["intents.jsonl"] = {"size": len(data), "sha256": _digest(data)}
+    if mutate_manifest:
+        mutate_manifest(manifest)
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return job_id, create_job_bundle(root).read_bytes(), image
 
 
 def _package(job_id: str = "job-001", *, wrong_checksum: bool = False, extra_entries=None) -> bytes:
@@ -352,6 +378,105 @@ def test_imports_inline_base64_and_redacts_portal_preview(service):
     assert page.status_code == 200
     assert "[data omitted]" in page.text
     assert payload not in page.text
+
+
+@pytest.mark.parametrize("database,status", [("oracle", "ACTIVE"), ("sql_server", "DRAFT"), ("oracle", "INACTIVE")])
+def test_pio_import_api_portal_downloads_and_compatibility(service, tmp_path, database, status):
+    client, _app, storage, _ = service
+    job_id, package, image = _pio_package(tmp_path, database=database, status=status)
+    response = _import(client, package)
+    assert response.status_code == 201, response.text
+    headers = {"Authorization": "Bearer read-secret"}
+    assert client.get(f"/api/pio/jobs/{job_id}/intents").status_code == 401
+    response = client.get(f"/api/pio/jobs/{job_id}/intents", headers=headers)
+    assert response.status_code == 200
+    intent = response.json()["intents"][0]
+    assert intent["status"] == status
+    assert intent["console_code"] == 6
+    assert intent["sub_console_code"] == 0
+    assert intent["phrases"][0] == {"lang": 2, "text": "Example topic"}
+    assert client.get(f"/api/pio/jobs/{job_id}/intents/{intent['key']}", headers=headers).json()["intent"] == intent
+    assert client.get(f"/api/pio/jobs/{job_id}/intents/missing", headers=headers).status_code == 404
+    detail = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
+    assert detail["format"] == "pio-chatbot-faq"
+    assert detail["source"]["database"] == database
+    assert detail["source"]["schema"] == ("UNI_REPOS" if database == "oracle" else "")
+    assert detail["counts"] == {"intents": 1, "phrases": 2, "answers": 1, "assets": 1}
+    listing = client.get("/api/v1/jobs", headers=headers).json()["items"]
+    assert listing[0]["counts"] == detail["counts"]
+    manifest_response = client.get(f"/api/v1/jobs/{job_id}/manifest", headers=headers)
+    manifest = manifest_response.json()
+    assert "schema_version" not in manifest and "job_id" not in manifest
+    for artifact in detail["artifacts"]:
+        download = client.get(f"/api/v1/jobs/{job_id}/artifacts/{artifact['id']}", headers=headers)
+        assert download.status_code == 200
+        assert _digest(download.content) == artifact["sha256"]
+        if artifact["type"] == "intents":
+            assert json.loads(download.content.decode().strip()) == intent
+    asset = next(path for path in manifest["files"] if path.startswith("assets/"))
+    assert client.get(f"/api/pio/jobs/{job_id}/{asset}", headers=headers).content == image
+    assert client.get(f"/api/v1/jobs/{job_id}/bundle", headers=headers).content == package
+    assert client.get(f"/api/v2/jobs/{job_id}/recordset", headers=headers).status_code == 409
+    assert client.get(f"/api/v1/jobs/{job_id}/sections", headers=headers).status_code == 409
+    assert (storage / "jobs" / job_id / "intents.jsonl").is_file()
+    assert not (storage / "jobs" / job_id / "source").exists()
+    assert _import(client, package).status_code == 409
+    assert _login(client, "admin", "correct horse battery staple").status_code == 303
+    page = client.get(f"/results/{job_id}")
+    assert page.status_code == 200
+    assert "Intents in source order" in page.text
+    assert "Example topic" in page.text and status in page.text
+    assert "Download original DOCX" not in page.text
+
+
+def test_pio_rejects_invalid_contracts_without_publication(service, tmp_path):
+    client, _app, storage, _ = service
+    cases = [
+        (lambda m: m["source"].__setitem__("schema", "wrong"), None),
+        (lambda m: m["source"].__setitem__("database", "unknown"), None),
+        (lambda m: m["counts"].__setitem__("phrases", 99), None),
+        (lambda m: m["counts"].__setitem__("assets", 0), None),
+        (lambda m: m["files"]["intents.jsonl"].__setitem__("sha256", "0" * 64), None),
+        (lambda m: m["files"]["intents.jsonl"].__setitem__("size", 0), None),
+        (lambda m: m["files"].__setitem__("../secret", {"size": 0, "sha256": "0" * 64}), None),
+        (None, lambda items: items[0].__setitem__("status", "unknown")),
+        (None, lambda items: items[0].__setitem__("title", "x" * 501)),
+        (None, lambda items: items[0].__setitem__("key", "not-a-key")),
+        (None, lambda items: items.append(items[0].copy())),
+        (None, lambda items: items[0]["phrases"][0].__setitem__("text", "x" * 1001)),
+        (None, lambda items: items[0]["phrases"][0].__setitem__("lang", True)),
+        (None, lambda items: items[0]["answers"].__setitem__("3", "<p>Unknown language</p>")),
+    ]
+    for source in (
+        '<img src="https://example.test/image.png">',
+        '<img src="data:image/png;base64,YQ==">',
+        '<img src="assets/missing.png">', '<img>',
+        '<img src="cb-asset-sha:' + "0" * 64 + '">',
+    ):
+        cases.append((None, lambda items, source=source: items[0]["answers"].__setitem__("2", source)))
+    for mutate_manifest, mutate_intents in cases:
+        _, package, _ = _pio_package(tmp_path, mutate_manifest=mutate_manifest, mutate_intents=mutate_intents)
+        response = _import(client, package)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] != "invalid_zip"
+    assert not any((storage / "jobs").iterdir())
+
+
+def test_pio_import_accepts_language_variants_under_one_intent(service, tmp_path):
+    client, _app, _storage, _ = service
+
+    def bilingual(items):
+        items[0]["answers"]["1"] = "<p>Arabic answer variant</p>"
+        items[0]["phrases"].append({"lang": 1, "text": "Arabic phrase variant"})
+
+    def counts(manifest):
+        manifest["counts"].update({"answers": 2, "phrases": 3})
+
+    job_id, package, _ = _pio_package(tmp_path, mutate_intents=bilingual, mutate_manifest=counts)
+    response = _import(client, package)
+    assert response.status_code == 201, response.text
+    result = client.get(f"/api/pio/jobs/{job_id}/intents", headers={"Authorization": "Bearer read-secret"})
+    assert set(result.json()["intents"][0]["answers"]) == {"1", "2"}
 
 
 def test_accepts_streamed_multipart_upload(service):

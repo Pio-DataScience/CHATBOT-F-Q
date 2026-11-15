@@ -9,3 +9,7 @@ doc/
 __pycache__/
 .pytest_cache/
 results_data/
+
+results.json
+
+/FAQ*

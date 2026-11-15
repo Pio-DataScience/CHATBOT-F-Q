@@ -140,7 +140,7 @@ The compiler can continue using the private server URL in `RESULTS_SERVICE_URL`.
 
 ## Result Package
 
-Each job is immutable and has this layout:
+Each existing v2 job is immutable and has this layout:
 
 ```text
 <job-id>/
@@ -150,13 +150,34 @@ Each job is immutable and has this layout:
   assets/<sha256>.<extension>  # present only in Assets mode when images exist
 ```
 
-`complete/result.json` is the canonical ordered result. Its root contains only `recordset`; each answer follows the `UNI_REPOS.CHATBOT_ANSWERS` shape and contains its `UNI_REPOS.USER_MANUAL_FAQ` question rows. IDs are sequential within the job. Version 2 packages do not contain section or size shards.
+For the **Existing v2 results** format, `complete/result.json` is the canonical ordered result. Its root contains only `recordset`; each answer follows the `UNI_REPOS.CHATBOT_ANSWERS` shape and contains its `UNI_REPOS.USER_MANUAL_FAQ` question rows. IDs are sequential within the job. Version 2 packages do not contain section or size shards.
 
-The compilation form offers two image representations. `Assets` is the default: embedded DOCX images are deduplicated into `assets/` by SHA-256 and answer HTML uses relative paths. `Inline Base64` stores normalized `data:image/...;base64,...` sources directly in the populated answer text column and omits asset artifacts. Inline output is self-contained at the JSON-record level, but repeated images are not deduplicated and the result can be substantially larger. Remote image URLs are invalid in both modes.
+The v2 compilation form offers two image representations. `Assets` is the default: embedded DOCX images are deduplicated into `assets/` by SHA-256 and answer HTML uses relative paths. `Inline Base64` stores normalized `data:image/...;base64,...` sources directly in the populated answer text column and omits asset artifacts. Inline output is self-contained at the JSON-record level, but repeated images are not deduplicated and the result can be substantially larger. Remote image URLs are invalid in both modes.
 
 The selected representation is recorded in `manifest.metadata.image_mode` as `assets` or `base64`. Version 2 manifests produced before this field was introduced remain valid and are interpreted as `assets`.
 
 See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
+
+### PIO Intent Package
+
+Select **PIO intent package** in the compilation form to export the additional `pio-chatbot-faq` format. The DOCX upload and question-generation process is unchanged. Each heading becomes a separate intent, containing the heading and generated questions as phrases and one answer for the selected language.
+
+```text
+<package-id>/
+  manifest.json
+  intents.jsonl
+  assets/<sha256>.<extension>  # omitted when there are no images
+```
+
+- **Intent status** defaults to `ACTIVE`; users can select `DRAFT` or `INACTIVE`.
+- Images are normal binary files, deduplicated by SHA-256. HTML references use `cb-asset-sha:<sha256>`; Base64 is not an output option for PIO packages.
+- Package name defaults to the document filename without its extension. Version defaults to the compilation date (`YYYY.MM.DD`). Both are editable.
+- Creator, country code, institution code and bank-map code are required. No tenant values are silently assigned.
+- **Package database** is export metadata only: `oracle` uses schema `UNI_REPOS`; `sql_server` uses an empty schema. Existing console lookups still use Oracle. Confirm that the receiving system recognizes the selected console/sub-console codes.
+- Every compilation generates new package and intent keys, including when compiling the same document again. Retrying publication preserves the already-generated keys.
+- The portable package intentionally contains no original DOCX, processing metadata or numeric database IDs. Its manifest `source` describes the database/tenant, not the uploaded file. The portal offers the ZIP, JSONL and asset downloads instead of an original-DOCX download.
+
+The receiving application's importer is responsible for assigning database IDs, attaching phrases/answers to intents and resolving asset hashes. This compiler does not write to the PIO Oracle/SQL Server tables or generate embeddings. Existing v1/v2 jobs remain readable.
 
 ## Team Workflow
 
@@ -177,6 +198,14 @@ The converter can generate a local job package without the web interface:
 Use `--image-mode base64` when the consumer needs images embedded directly in each answer record.
 
 Omit `--gen-questions` to export headings and answers without generated alternatives.
+
+For a PIO package (tenant values below are examples; replace them with your actual scope):
+
+```powershell
+.\.venv\Scripts\python.exe main.py --in backup\EN_doc.docx --out output\work\pio --jobs-dir output\jobs --product BANKBI --lang 2 --console 2002 --sub-console 32 --answers-to OTH --output-format pio --package-database oracle --created-by "Your name" --country-code 400 --inst-code 1 --bank-map-code CAP --intent-status ACTIVE
+```
+
+Use `--package-name` and `--package-version` to override the filename/date defaults, or `--package-database sql_server` for an empty schema. PIO always outputs binary assets, even if an API/CLI caller also sends `image_mode=base64`.
 
 ## Verification
 

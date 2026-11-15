@@ -12,6 +12,7 @@ from src.faq.splitter import split_into_faq_items
 from src.io.docx_to_html import convert_docx_to_html
 from src.products import ProductError, validate_selection
 from src.results.exporter import create_job_bundle, export_job
+from src.results.pio import export_pio_job, pio_options
 from src.utils.files import ensure_dir, write_text
 
 
@@ -63,6 +64,15 @@ def build_parser():
     )
 
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
+    p.add_argument("--output-format", choices=["v2", "pio"], default="v2")
+    p.add_argument("--package-database", choices=["oracle", "sql_server"], default="oracle")
+    p.add_argument("--package-name", default=None)
+    p.add_argument("--package-version", default=None)
+    p.add_argument("--created-by", default=None)
+    p.add_argument("--country-code", type=int, default=None)
+    p.add_argument("--inst-code", type=int, default=None)
+    p.add_argument("--bank-map-code", default=None)
+    p.add_argument("--intent-status", choices=["ACTIVE", "DRAFT", "INACTIVE"], default="ACTIVE")
     p.add_argument("--jobs-dir", default="output/jobs", help="Export jobs directory")
     return p
 
@@ -72,6 +82,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.qmin > args.qmax:
         parser.error("--qmin must be less than or equal to --qmax")
+    options = None
+    if args.output_format == "pio":
+        try:
+            options = pio_options(
+                filename=args.docx, package_name=args.package_name,
+                package_version=args.package_version, created_by=args.created_by,
+                package_database=args.package_database, country_code=args.country_code,
+                inst_code=args.inst_code, bank_map_code=args.bank_map_code,
+                intent_status=args.intent_status,
+            )
+            if (args.lang, args.answers_to) not in ((1, "AR"), (2, "OTH")):
+                raise ValueError("PIO language/answer target must be 1/AR or 2/OTH")
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.image_mode = "assets"
     try:
         selection = validate_selection(args.product, args.console, args.sub_console)
     except ProductError as exc:
@@ -187,14 +212,10 @@ def main(argv=None):
                 "pio_sub_utility_code": args.sub_console,
             }
         )
-    export_job(
-        job_dir,
-        docx_path,
-        items,
-        qrows,
-        metadata,
-        job_id,
-    )
+    if args.output_format == "pio":
+        export_pio_job(job_dir, docx_path, items, qrows, metadata, job_id, options)
+    else:
+        export_job(job_dir, docx_path, items, qrows, metadata, job_id)
     bundle_path = create_job_bundle(job_dir)
 
     logger.info("FAQ processing pipeline completed successfully")

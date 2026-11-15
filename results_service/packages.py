@@ -21,6 +21,11 @@ from urllib.parse import unquote, urlsplit
 
 from .config import Settings
 from .database import Database, utc_now
+from src.results.pio import (
+    PIO_CATALOG_VERSION, PIO_FORMAT,
+    validate_manifest as validate_pio_manifest,
+    validate_intents as validate_pio_intents,
+)
 
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -564,9 +569,52 @@ def _validate_manifest_v2(manifest: dict[str, Any], root: str, extracted_dir: Pa
     )
 
 
+def _validate_manifest_pio(manifest: dict, extracted_dir: Path) -> ValidatedPackage:
+    try:
+        validate_pio_manifest(manifest)
+    except ValueError as exc:
+        raise PackageError("invalid_manifest", str(exc)) from exc
+    files = manifest["files"]
+    actual = {path.relative_to(extracted_dir).as_posix() for path in extracted_dir.rglob("*") if path.is_file()}
+    if actual != set(files) | {"manifest.json"}:
+        raise PackageError("invalid_package", "PIO file inventory does not match manifest")
+    artifacts = []
+    for relative, entry in files.items():
+        path = extracted_dir / relative
+        if path.stat().st_size != entry["size"]:
+            raise PackageError("size_mismatch", f"file size does not match manifest: {relative}")
+        if _sha256(path) != entry["sha256"]:
+            raise PackageError("checksum_mismatch", f"file checksum does not match manifest: {relative}")
+        artifacts.append({
+            "type": "intents" if relative == "intents.jsonl" else "asset",
+            "path": relative, "size_bytes": entry["size"], "sha256": entry["sha256"],
+            "records": manifest["counts"]["intents"] if relative == "intents.jsonl" else None,
+        })
+    try:
+        with (extracted_dir / "intents.jsonl").open(encoding="utf-8") as source:
+            intents = [json.loads(line) for line in source if line.strip()]
+        validate_pio_intents(intents, manifest)
+    except (ValueError, UnicodeError, OSError) as exc:
+        raise PackageError("invalid_intents", str(exc)) from exc
+
+    def single(values):
+        values = set(values)
+        return str(next(iter(values))) if len(values) == 1 else None
+
+    return ValidatedPackage(
+        manifest["package_id"], manifest, artifacts, extracted_dir, "intents.jsonl",
+        single(p["lang"] for i in intents for p in i["phrases"]),
+        single(i["console_code"] for i in intents),
+        single(i["sub_console_code"] for i in intents),
+        PIO_CATALOG_VERSION, None, manifest["counts"]["answers"],
+    )
+
+
 def _validate_manifest(manifest: Any, root: str, extracted_dir: Path) -> ValidatedPackage:
     if not isinstance(manifest, dict):
         raise PackageError("invalid_manifest", "manifest.json must contain a JSON object")
+    if manifest.get("format") == PIO_FORMAT:
+        return _validate_manifest_pio(manifest, extracted_dir)
     if manifest.get("schema_version") == "2.0":
         return _validate_manifest_v2(manifest, root, extracted_dir)
     return _validate_manifest_v1(manifest, root, extracted_dir)
@@ -610,7 +658,10 @@ def validate_and_extract(zip_path: Path, extraction_parent: Path, settings: Sett
         written = 0
         for info in infos:
             relative = PurePosixPath(info.filename.rstrip("/"))
-            destination = unpacked.joinpath(*relative.parts)
+            # The ZIP root is validated separately. Do not repeat its (often
+            # UUID-sized) name inside staging: hashed asset paths can otherwise
+            # exceed Windows' path limit even for normal package layouts.
+            destination = unpacked.joinpath(*relative.parts[1:])
             if info.is_dir():
                 destination.mkdir(parents=True, exist_ok=True)
                 continue
@@ -628,7 +679,7 @@ def validate_and_extract(zip_path: Path, extraction_parent: Path, settings: Sett
                 raise PackageError("invalid_zip", "ZIP entry could not be safely extracted") from exc
             if destination.stat().st_size != info.file_size:
                 raise PackageError("invalid_zip", "ZIP entry size is inconsistent")
-    job_dir = unpacked / root
+    job_dir = unpacked
     manifest_path = job_dir / "manifest.json"
     if not manifest_path.is_file():
         raise PackageError("missing_manifest", "package must contain <job-id>/manifest.json")
@@ -700,6 +751,12 @@ def import_package(
             moved_bundle = True
             source = package.manifest["source"]
             counts = package.manifest["counts"]
+            is_pio = package.schema_version == PIO_CATALOG_VERSION
+            if is_pio:
+                # PIO source describes a database, not a DOCX. These catalog-only
+                # fields identify the intent artifact; the manifest is unchanged.
+                intent_file = package.manifest["files"]["intents.jsonl"]
+                source = {"filename": package.manifest["name"], "sha256": intent_file["sha256"], "size_bytes": intent_file["size"]}
             connection.execute(
                 """INSERT INTO jobs
                    (job_id, created_at, imported_at, source_filename, source_sha256, source_size_bytes,
@@ -708,7 +765,7 @@ def import_package(
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     package.job_id, package.manifest["created_at"], utc_now(), source["filename"],
-                    source["sha256"].lower(), source["size_bytes"], counts.get("sections", 0), counts["questions"],
+                    source["sha256"].lower(), source["size_bytes"], counts.get("intents", counts.get("sections", 0)), counts["phrases"] if is_pio else counts["questions"],
                     counts["assets"], package.language, package.console, package.subconsole,
                     json.dumps(package.manifest, ensure_ascii=False, separators=(",", ":")),
                     package.schema_version, package.product, package.answers_count,

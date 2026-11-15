@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PIO Chatbot FAQ Intent 1 (one JSONL line)",
+  "type": "object", "additionalProperties": false,
+  "required": ["key", "title", "title_en", "category", "status", "console_code", "sub_console_code", "phrases", "answers"],
+  "properties": {
+    "key": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "title": {"type": "string", "minLength": 1, "maxLength": 500},
+    "title_en": {"type": ["string", "null"], "minLength": 1, "maxLength": 500},
+    "category": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+    "status": {"enum": ["ACTIVE", "DRAFT", "INACTIVE"]},
+    "console_code": {"type": "integer", "minimum": 0},
+    "sub_console_code": {"type": "integer", "minimum": 0},
+    "phrases": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["lang", "text"],
+        "properties": {
+          "lang": {"type": "integer", "enum": [1, 2]},
+          "text": {"type": "string", "minLength": 1, "maxLength": 1000}
+        }
+      }
+    },
+    "answers": {
+      "type": "object", "propertyNames": {"enum": ["1", "2"]},
+      "additionalProperties": {"type": "string"}
+    }
+  }
+}

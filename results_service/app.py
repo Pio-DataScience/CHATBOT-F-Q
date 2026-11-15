@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from src.results.pio import PIO_CATALOG_VERSION
 
 from .config import Settings
 from .database import Database, utc_now
@@ -159,6 +160,13 @@ def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> d
         "console": row["console"],
         "subconsole": row["subconsole"],
     }
+    if row["schema_version"] == PIO_CATALOG_VERSION:
+        manifest = json.loads(row["manifest_json"])
+        value.update({
+            "format": manifest["format"], "format_version": manifest["format_version"],
+            "name": manifest["name"], "version": manifest["version"],
+            "source": manifest["source"], "counts": manifest["counts"],
+        })
     if artifacts is not None:
         value["artifacts"] = [
             {
@@ -201,6 +209,11 @@ def _load_recordset(settings: Settings, row: sqlite3.Row, artifacts: list[sqlite
     if isinstance(document, dict) and isinstance(document.get("recordset"), list):
         return document["recordset"]
     return []
+
+
+def _load_intents(settings: Settings, row: sqlite3.Row) -> list[dict[str, Any]]:
+    with _artifact_path(settings, row["job_id"], "intents.jsonl").open(encoding="utf-8") as source:
+        return [json.loads(line) for line in source if line.strip()]
 
 
 class _PlainTextParser(HTMLParser):
@@ -507,7 +520,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"<td>{html.escape(row['language'] or '')}</td><td>{html.escape(row['product'] or '')}</td>"
             f"<td>{html.escape(row['console'] or '')}</td>"
             f"<td>{row['answers_count'] if row['schema_version'] == '2.0' else row['sections_count']} "
-            f"{'answers' if row['schema_version'] == '2.0' else 'sections'} / {row['questions_count']} questions / "
+            f"{'answers' if row['schema_version'] == '2.0' else 'intents' if row['schema_version'] == PIO_CATALOG_VERSION else 'sections'} / {row['questions_count']} questions / "
             f"{row['assets_count']} assets</td></tr>"
             for row in rows
         )
@@ -533,7 +546,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"<small>{html.escape(item['type'])}, {item['size_bytes']} bytes</small></li>"
             for item in artifacts
         )
-        if row["schema_version"] == "2.0":
+        if row["schema_version"] == PIO_CATALOG_VERSION:
+            result_heading = "Intents in source order"
+            cards = []
+            for intent in _load_intents(settings, row):
+                phrases = "".join(
+                    f"<li>Language {p['lang']}: {html.escape(p['text'])}</li>"
+                    for p in intent["phrases"]
+                )
+                answers = "".join(
+                    f"<h4>Answer — language {html.escape(lang)}</h4>"
+                    f"<p>{html.escape(_plain_html(answer))}</p>"
+                    f"<details><summary>HTML source</summary><pre>{html.escape(answer)}</pre></details>"
+                    for lang, answer in intent["answers"].items()
+                )
+                cards.append(
+                    f"<section class='card'><h3>{html.escape(intent['title'])}</h3>"
+                    f"<p>{html.escape(intent['key'])} — {html.escape(intent['status'])}</p>"
+                    f"{answers}<h4>Phrases</h4><ol>{phrases}</ol></section>"
+                )
+            result_cards = "".join(cards) or "<p>No intents were found.</p>"
+        elif row["schema_version"] == "2.0":
             recordset = _load_recordset(settings, row, artifacts)
             answer_cards: list[str] = []
             for answer in recordset:
@@ -566,9 +599,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "<button class='danger' type='submit'>Delete job</button></form>"
             )
         metadata = html.escape(json.dumps(_job_json(row), ensure_ascii=False, indent=2))
+        original_link = (
+            f"<a href='/results/{quote(job_id, safe='')}/original'>Download original DOCX</a> &nbsp; "
+            if row["schema_version"] != PIO_CATALOG_VERSION else ""
+        )
         body = (
             _header(identity, identity.csrf_token or "") + f"<main><h1>{html.escape(job_id)}</h1>"
-            f"<p><a href='/results/{quote(job_id, safe='')}/original'>Download original DOCX</a> &nbsp; "
+            f"<p>{original_link}"
             f"<a href='/results/{quote(job_id, safe='')}/bundle'>Download complete ZIP</a></p>"
             f"<div class='card'><h2>Metadata</h2><pre>{metadata}</pre><h2>Artifacts</h2><ul>{artifact_items}</ul>{admin_form}</div>"
             f"<h2>{result_heading}</h2>{result_cards}</main>"
@@ -709,8 +746,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = _job_row(db, job_id)
         if row is None:
             raise HTTPException(404, "Job not found")
-        if row["schema_version"] == "2.0":
-            raise HTTPException(409, "This v2 job exposes answers through /api/v2/jobs/{job_id}/recordset")
+        if row["schema_version"] != "1.0":
+            raise HTTPException(409, "This job does not contain v1 sections; use its format-specific API")
         sections = _load_sections(settings, row, _artifacts(db, job_id))
         return {"job_id": job_id, "sections": sections}
 
@@ -720,8 +757,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = _job_row(db, job_id)
         if row is None:
             raise HTTPException(404, "Job not found")
-        if row["schema_version"] == "2.0":
-            raise HTTPException(409, "This v2 job does not contain v1 sections")
+        if row["schema_version"] != "1.0":
+            raise HTTPException(409, "This job does not contain v1 sections")
         sections = _load_sections(settings, row, _artifacts(db, job_id))
         for index, section in enumerate(sections):
             if _section_id(section, index) == section_id:
@@ -745,7 +782,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(404, "Job not found")
         if row["schema_version"] != "2.0":
-            raise HTTPException(409, "This v1 job exposes sections through /api/v1/jobs/{job_id}/sections")
+            raise HTTPException(409, "This job does not contain a v2 recordset")
         return {"job_id": job_id, "recordset": _load_recordset(settings, row, _artifacts(db, job_id))}
 
     @app.get("/api/v2/jobs/{job_id}/answers/{answer_id}")
@@ -755,7 +792,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(404, "Job not found")
         if row["schema_version"] != "2.0":
-            raise HTTPException(409, "This v1 job does not contain v2 answers")
+            raise HTTPException(409, "This job does not contain v2 answers")
         answer = next(
             (item for item in _load_recordset(settings, row, _artifacts(db, job_id)) if item["ID"] == answer_id),
             None,
@@ -766,6 +803,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v2/jobs/{job_id}/assets/{asset_path:path}")
     async def api_asset(job_id: str, asset_path: str, request: Request):
+        _require_api(request, db, "read", allow_session=True)
+        return asset_response(job_id, asset_path)
+
+    @app.get("/api/pio/jobs/{job_id}/intents")
+    async def api_intents(job_id: str, request: Request):
+        _require_api(request, db, "read", allow_session=True)
+        row = _job_row(db, job_id)
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        if row["schema_version"] != PIO_CATALOG_VERSION:
+            raise HTTPException(409, "This job does not contain PIO intents")
+        return {"job_id": job_id, "intents": _load_intents(settings, row)}
+
+    @app.get("/api/pio/jobs/{job_id}/intents/{intent_key}")
+    async def api_intent(job_id: str, intent_key: str, request: Request):
+        result = await api_intents(job_id, request)
+        intent = next((item for item in result["intents"] if item["key"] == intent_key), None)
+        if intent is None:
+            raise HTTPException(404, "Intent not found")
+        return {"job_id": job_id, "intent": intent}
+
+    @app.get("/api/pio/jobs/{job_id}/assets/{asset_path:path}")
+    async def api_pio_asset(job_id: str, asset_path: str, request: Request):
         _require_api(request, db, "read", allow_session=True)
         return asset_response(job_id, asset_path)
 

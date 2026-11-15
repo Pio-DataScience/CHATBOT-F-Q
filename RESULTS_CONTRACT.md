@@ -2,15 +2,77 @@
 
 ## Compatibility
 
-The compiler emits schema version `2.0`. Consumers must read `manifest.json`, check `schema_version`, and reject unsupported major versions. The results service continues to accept and expose previously produced `1.0` jobs.
+The compiler defaults to schema version `2.0` and additionally supports selectable PIO intent packages. Consumers must inspect `manifest.json`: PIO packages declare `format="pio-chatbot-faq"` and `format_version=1`; existing packages declare `schema_version`. These version namespaces are independent. The results service continues to accept and expose previously produced `1.0` and `2.0` jobs.
 
 Machine-readable schemas are available at:
 
 - `schemas/result-v2.0.schema.json`
 - `schemas/manifest-v2.0.schema.json`
 - `schemas/result-v1.0.schema.json` and `schemas/manifest-v1.0.schema.json` for legacy jobs
+- `schemas/pio-manifest-v1.schema.json` and `schemas/pio-intent-v1.schema.json` for portable PIO packages
 
-## Package Layout
+## PIO Intent Package (Additional Format)
+
+```text
+<package-id>/
+  manifest.json
+  intents.jsonl
+  assets/<sha256>.<extension>
+```
+
+`intents.jsonl` is UTF-8 JSON Lines: one complete intent object per line, not a JSON array or a `recordset` wrapper.
+
+```json
+{"key":"0123456789abcdef0123456789abcdef","title":"Example topic","title_en":"Example topic","category":null,"status":"ACTIVE","console_code":6,"sub_console_code":0,"phrases":[{"lang":2,"text":"Example topic"},{"lang":2,"text":"How does this work?"}],"answers":{"2":"<div class=\"faq-a\"><p>Answer</p></div>"}}
+```
+
+### Intent Mapping
+
+- One document heading becomes one intent. Repeated headings remain separate intents.
+- `key` is a fresh 32-character lowercase hexadecimal UUID for each compilation. It maps to `PIO_CHATBOT_INTENT.INTENT_KEY`, not the numeric primary key.
+- `title` is the heading (non-empty, at most 500 characters). English documents also populate `title_en` with that heading; Arabic documents leave `title_en` null. No title translation or cross-document language merging is performed.
+- `category` defaults to null. `status` defaults to `ACTIVE` but can be selected as `DRAFT` or `INACTIVE` for the compilation.
+- `console_code` and `sub_console_code` retain the validated product selection, including existing BANKBI composite-code encoding and BPM sub-console `0` behaviour.
+- `phrases` contains the heading followed by generated alternatives, each with numeric `lang` and non-empty `text` of at most 1000 characters. It maps to `PIO_CHATBOT_PHRASE`.
+- `answers` maps string language IDs (`"1"` Arabic, `"2"` English) to answer HTML. It maps to `PIO_CHATBOT_INTENT_ANSWER`; its unique `(INTENT_ID, LANG_ID)` relationship allows one answer per language, not several unrelated same-language answers under an intent.
+- No numeric IDs, foreign keys, legacy IDs, embeddings or database audit columns are exported. The receiving importer assigns/resolves them. This system only publishes files; it does not insert into business tables.
+
+### Images
+
+Images are decoded to ordinary binary files and deduplicated by SHA-256. Every image `src` is `cb-asset-sha:<64-character lowercase SHA-256>` and resolves to a declared `assets/<sha256>.<extension>` file. The target table is `PIO_CHATBOT_ASSET` (singular). The importer maps each portable hash reference to the stored asset. Base64, remote image URLs, relative image sources and undeclared image references are rejected in this format. The assets directory is omitted when empty.
+
+### PIO Manifest
+
+The manifest has exactly these fields:
+
+- `format`: `"pio-chatbot-faq"`; `format_version`: integer `1`.
+- `package_id`: fresh 32-character lowercase hexadecimal UUID; generated ZIPs use it as their root directory name.
+- `name`: editable, defaults to the uploaded filename stem.
+- `version`: editable, defaults to compilation date `YYYY.MM.DD`.
+- `created_at`: ISO-8601 timestamp; generated timestamps use UTC with `Z`. Sample-compatible timestamps without an offset are also accepted on import.
+- `created_by`: required user input (at most 100 UTF-8 bytes).
+- `source`: `{database, schema, country_code, inst_code, bank_map_code}`. The database is `oracle` with schema `UNI_REPOS`, or `sql_server` with schema `""`. Country and institution are explicitly supplied non-negative integers; bank-map is required non-empty text (at most 50 UTF-8 bytes). No tenant defaults are invented.
+- `statuses`: supported intent statuses (`ACTIVE`, `DRAFT`, `INACTIVE`); each intent's selected status must be included.
+- `counts`: exact `intents`, `phrases`, language-specific `answers`, and binary `assets` counts.
+- `files`: maps `intents.jsonl` and asset paths to `{sha256, size}`; sizes are UTF-8/binary byte lengths. The manifest does not list itself.
+
+Unlike v2, `source` is database/tenant provenance, not DOCX provenance. There is no original DOCX or extra processing file in the portable package. Internal catalog fields do not add fields to the exported manifest. The package database selector changes export metadata only; Oracle-backed product lookups remain unchanged. SQL Server connectivity, code remapping and the receiving importer's dialect handling are not implemented here.
+
+### Publication and Read APIs
+
+Existing authenticated import, job listing, manifest, artifact and bundle endpoints accept PIO packages as well as v1/v2. Internal job responses identify PIO packages with `schema_version="pio-chatbot-faq/1"` and also expose the external `format`/`format_version`; this internal marker is never added to the portable manifest.
+
+```text
+GET /api/pio/jobs/{job_id}/intents
+GET /api/pio/jobs/{job_id}/intents/{intent_key}
+GET /api/pio/jobs/{job_id}/assets/{sha256}.{extension}
+```
+
+These endpoints require read authorization, like existing result endpoints. Download `intents.jsonl` through its artifact endpoint for the exact unwrapped JSONL file. Portal intent previews show escaped text/source, not executable answer HTML. V1 section and v2 recordset endpoints reject PIO jobs with HTTP 409.
+
+Recompiling creates new keys; publication retries reuse the same package. Duplicate package IDs are rejected with HTTP 409. Whether downstream imports create new business records depends on the receiving application's import policy.
+
+## Version 2 Package Layout
 
 Each ZIP contains exactly one top-level job directory:
 

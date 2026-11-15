@@ -175,14 +175,39 @@ def main():
             lang, answers_to = None, None
 
     with col2:
+        st.subheader("Output Format")
+        format_label = st.selectbox(
+            "Result package format", ["Existing v2 results", "PIO intent package"]
+        )
+        output_format = "pio" if format_label == "PIO intent package" else "v2"
+        package_fields = {}
+        if output_format == "pio":
+            st.caption("One intent per heading, with questions and an answer for the selected language.")
+            package_database = st.selectbox("Package database", ["oracle", "sql_server"])
+            st.caption(
+                "Export metadata only; console lookups still use Oracle. "
+                + ("Schema: UNI_REPOS" if package_database == "oracle" else 'Schema: empty ("")')
+            )
+            package_fields = {
+                "package_database": package_database,
+                "package_name": st.text_input("Package name (blank uses document filename)"),
+                "package_version": st.text_input("Package version (blank uses compilation date)"),
+                "created_by": st.text_input("Created by (required)"),
+                "country_code": st.number_input("Country code (required)", min_value=0, value=None, step=1),
+                "inst_code": st.number_input("Institution code (required)", min_value=0, value=None, step=1),
+                "bank_map_code": st.text_input("Bank-map code (required)", max_chars=50),
+                "intent_status": st.selectbox("Intent status", ["ACTIVE", "DRAFT", "INACTIVE"]),
+            }
         st.subheader("Image Output")
-        image_mode_label = st.selectbox(
-            "Image format in result package",
-            ["Asset files (recommended)", "Inline Base64"],
-        )
-        image_mode = (
-            "base64" if image_mode_label == "Inline Base64" else "assets"
-        )
+        if output_format == "pio":
+            image_mode = "assets"
+            st.info("PIO uses binary image files with SHA-256 references, not inline Base64.")
+        else:
+            image_mode_label = st.selectbox(
+                "Image format in result package",
+                ["Asset files (recommended)", "Inline Base64"],
+            )
+            image_mode = "base64" if image_mode_label == "Inline Base64" else "assets"
         st.caption(
             "Asset files keep JSON smaller. Inline Base64 embeds every image "
             "inside the answer HTML."
@@ -225,6 +250,14 @@ def main():
         if qmin > qmax:
             st.error("Minimum questions cannot exceed maximum questions")
             return
+        if output_format == "pio" and (
+            package_fields["country_code"] is None
+            or package_fields["inst_code"] is None
+            or not package_fields["bank_map_code"].strip()
+            or not package_fields["created_by"].strip()
+        ):
+            st.error("Enter the country code, institution code, bank-map code and creator.")
+            return
 
         params = {
             "product": product,
@@ -233,6 +266,8 @@ def main():
             "lang": lang,
             "answers_to": answers_to,
             "image_mode": image_mode,
+            "output_format": output_format,
+            **package_fields,
             "gen_questions": gen_questions,
             "lm_base": lm_base,
             "lm_model": lm_model,
