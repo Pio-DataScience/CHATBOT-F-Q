@@ -467,7 +467,11 @@ def create_job_bundle(job_dir: Path) -> Path:
                 if path.resolve() == bundle_path.resolve(strict=False):
                     continue
                 relative_path = path.relative_to(job_dir).as_posix()
-                archive.write(path, arcname=f"{job_id}/{relative_path}")
+                archive_path = (
+                    relative_path if manifest.get("format") == "pio-chatbot-faq"
+                    else f"{job_id}/{relative_path}"
+                )
+                archive.write(path, arcname=archive_path)
         os.replace(temporary_path, bundle_path)
     except BaseException:
         temporary_path.unlink(missing_ok=True)

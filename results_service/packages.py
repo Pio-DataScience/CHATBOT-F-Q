@@ -652,16 +652,18 @@ def validate_and_extract(zip_path: Path, extraction_parent: Path, settings: Sett
                 raise PackageError("zip_size_limit", "ZIP uncompressed size exceeds the configured limit")
             if info.file_size and info.file_size > max(1, info.compress_size) * settings.max_compression_ratio:
                 raise PackageError("zip_bomb", "ZIP entry exceeds the configured compression ratio")
-        if len(roots) != 1:
+        flat = any(info.filename == "manifest.json" and not info.is_dir() for info in infos)
+        if not flat and len(roots) != 1:
             raise PackageError("invalid_layout", "ZIP must contain exactly one top-level job directory")
-        root = next(iter(roots))
+        root = "" if flat else next(iter(roots))
         written = 0
         for info in infos:
             relative = PurePosixPath(info.filename.rstrip("/"))
-            # The ZIP root is validated separately. Do not repeat its (often
-            # UUID-sized) name inside staging: hashed asset paths can otherwise
-            # exceed Windows' path limit even for normal package layouts.
-            destination = unpacked.joinpath(*relative.parts[1:])
+            # Flat PIO archives already contain package-relative paths. For
+            # legacy wrapped archives, strip the redundant directory in staging
+            # to avoid exceeding Windows' path limit for hashed assets.
+            parts = relative.parts if flat else relative.parts[1:]
+            destination = unpacked.joinpath(*parts)
             if info.is_dir():
                 destination.mkdir(parents=True, exist_ok=True)
                 continue
@@ -682,12 +684,14 @@ def validate_and_extract(zip_path: Path, extraction_parent: Path, settings: Sett
     job_dir = unpacked
     manifest_path = job_dir / "manifest.json"
     if not manifest_path.is_file():
-        raise PackageError("missing_manifest", "package must contain <job-id>/manifest.json")
+        raise PackageError("missing_manifest", "package must contain manifest.json at its package root")
     try:
         with manifest_path.open("r", encoding="utf-8") as manifest_file:
             manifest = json.load(manifest_file)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PackageError("invalid_manifest", "manifest.json is not valid UTF-8 JSON") from exc
+    if flat and (not isinstance(manifest, dict) or manifest.get("format") != PIO_FORMAT):
+        raise PackageError("invalid_layout", "only PIO packages may omit the top-level directory")
     return _validate_manifest(manifest, root, job_dir)
 
 

@@ -14,13 +14,15 @@ Machine-readable schemas are available at:
 ## PIO Intent Package (Additional Format)
 
 ```text
-<package-id>/
+<package-id>.zip (contents at ZIP root)
   manifest.json
   intents.jsonl
   assets/<sha256>.<extension>
 ```
 
 `intents.jsonl` is UTF-8 JSON Lines: one complete intent object per line, not a JSON array or a `recordset` wrapper.
+
+New PIO ZIPs have no wrapper directory. The importer also accepts previously generated single-directory PIO archives. Mixed layouts and undeclared files are rejected. Flat archives are supported only for PIO; v1/v2 still require their original wrapper directory. Package identity comes from `manifest.package_id`, not a folder name.
 
 ```json
 {"key":"0123456789abcdef0123456789abcdef","title":"Example topic","title_en":"Example topic","category":null,"status":"ACTIVE","console_code":6,"sub_console_code":0,"phrases":[{"lang":2,"text":"Example topic"},{"lang":2,"text":"How does this work?"}],"answers":{"2":"<div class=\"faq-a\"><p>Answer</p></div>"}}
@@ -30,7 +32,7 @@ Machine-readable schemas are available at:
 
 - One document heading becomes one intent. Repeated headings remain separate intents.
 - `key` is a fresh 32-character lowercase hexadecimal UUID for each compilation. It maps to `PIO_CHATBOT_INTENT.INTENT_KEY`, not the numeric primary key.
-- `title` is the heading (non-empty, at most 500 characters). English documents also populate `title_en` with that heading; Arabic documents leave `title_en` null. No title translation or cross-document language merging is performed.
+- Without translation, `title` is the heading (non-empty, at most 500 characters). English documents also populate `title_en` with that heading; Arabic documents leave `title_en` null. With optional Argos translation, `title` contains Arabic and `title_en` contains English, retaining the original heading in its corresponding language field. No cross-document language merging is performed.
 - `category` defaults to null. `status` defaults to `ACTIVE` but can be selected as `DRAFT` or `INACTIVE` for the compilation.
 - `console_code` and `sub_console_code` retain the validated product selection, including existing BANKBI composite-code encoding and BPM sub-console `0` behaviour.
 - `phrases` contains the heading followed by generated alternatives, each with numeric `lang` and non-empty `text` of at most 1000 characters. It maps to `PIO_CHATBOT_PHRASE`.
@@ -46,7 +48,7 @@ Images are decoded to ordinary binary files and deduplicated by SHA-256. Every i
 The manifest has exactly these fields:
 
 - `format`: `"pio-chatbot-faq"`; `format_version`: integer `1`.
-- `package_id`: fresh 32-character lowercase hexadecimal UUID; generated ZIPs use it as their root directory name.
+- `package_id`: fresh 32-character lowercase hexadecimal UUID; generated ZIP filenames use this ID, but there is no wrapper directory inside new PIO ZIPs.
 - `name`: editable, defaults to the uploaded filename stem.
 - `version`: editable, defaults to compilation date `YYYY.MM.DD`.
 - `created_at`: ISO-8601 timestamp; generated timestamps use UTC with `Z`. Sample-compatible timestamps without an offset are also accepted on import.
@@ -71,6 +73,16 @@ GET /api/pio/jobs/{job_id}/assets/{sha256}.{extension}
 These endpoints require read authorization, like existing result endpoints. Download `intents.jsonl` through its artifact endpoint for the exact unwrapped JSONL file. Portal intent previews show escaped text/source, not executable answer HTML. V1 section and v2 recordset endpoints reject PIO jobs with HTTP 409.
 
 Recompiling creates new keys; publication retries reuse the same package. Duplicate package IDs are rejected with HTTP 409. Whether downstream imports create new business records depends on the receiving application's import policy.
+
+### Optional Bilingual Compilation
+
+`translate=true` on `/compile` (CLI `--translate`) is supported only with `output_format=pio`. The document's selected source language determines direction: English `2` to Arabic `1`, or Arabic `1` to English `2`. Source-language questions are generated first, then headings, questions and visible answer text are translated using installed direct Argos model packages v1.0. Normal compilation remains source-only and does not require Argos.
+
+The same intent key holds both language variants. Original answer HTML and source phrases are retained; target-language phrases are appended and the translated answer is added under the other language key. `counts.answers` counts each language-specific answer, and `counts.phrases` counts phrases in both languages. Intent and asset counts do not double. Image hashes and binary files are identical in both answer variants. Status and tenant/console selection remain unchanged. The portable manifest gains no translation-specific fields, so this stays format version 1.
+
+Translation preserves HTML tags/attributes and image references, skips code/preformatted/explicitly non-translatable text, and applies RTL for Arabic or LTR for English in the translated answer wrapper. It does not perform OCR or translate screenshot pixels. Translation uses bounded visible-text chunks rather than raw HTML; inline formatting can reduce linguistic context, so human review is recommended. Missing models or translation errors stop bilingual compilation, and the 500-character title/1000-character phrase limits are enforced without truncation. No partial bilingual package is published.
+
+`GET /translation/status` reports optional readiness by direction; it does not connect to a business database or download models. `setup_argos.py` is the explicit online/offline provisioning step, with pinned archive SHA-256 values in `config/argos-models.json`. Ordinary compiler health and existing result APIs do not depend on translation being installed.
 
 ## Version 2 Package Layout
 

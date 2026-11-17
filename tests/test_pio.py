@@ -66,7 +66,7 @@ def test_pio_export_exact_shape_and_binary_assets(tmp_path, pio_input, database,
     validate_manifest(manifest)
     validate_intents(intents, manifest)
     with zipfile.ZipFile(create_job_bundle(root)) as archive:
-        assert set(archive.namelist()) == {f"{job_id}/{path}" for path in ["manifest.json", *manifest["files"]]}
+        assert set(archive.namelist()) == {"manifest.json", *manifest["files"]}
 
 
 def test_recompiling_produces_fresh_keys_and_arabic_mapping(tmp_path, pio_input):
@@ -92,6 +92,38 @@ def test_pio_without_images_omits_asset_directory(tmp_path, pio_input):
     assert manifest["counts"]["assets"] == 0
     assert set(manifest["files"]) == {"intents.jsonl"}
     assert not (root / "assets").exists()
+
+
+@pytest.mark.parametrize("lang", [1, 2])
+def test_bilingual_export_has_correct_counts_and_one_set_of_assets(tmp_path, pio_input, lang):
+    from tests_translation_helper import fake_translator
+
+    source, items, rows, metadata, options, _ = pio_input
+    metadata["lang"] = lang
+    job_id = uuid.uuid4().hex
+    root = tmp_path / job_id
+    intents = export_pio_job(root, source, items, rows, metadata, job_id, options, translator=fake_translator(lang))
+    manifest = json.loads((root / "manifest.json").read_text("utf-8"))
+    assert manifest["counts"] == {"intents": 2, "phrases": 8, "answers": 4, "assets": 1}
+    assert all(set(intent["answers"]) == {"1", "2"} for intent in intents)
+    validate_intents(intents, manifest)
+    with zipfile.ZipFile(create_job_bundle(root)) as archive:
+        assert "manifest.json" in archive.namelist()
+        assert "intents.jsonl" in archive.namelist()
+
+
+def test_failed_translation_does_not_publish_a_partial_job(tmp_path, pio_input):
+    from src.translation import TranslationError
+    from tests_translation_helper import fake_translator
+
+    source, items, rows, metadata, options, _ = pio_input
+    job_id = uuid.uuid4().hex
+    tr = fake_translator(2)
+    with patch.object(tr, "html", side_effect=TranslationError("model failure")):
+        with pytest.raises(TranslationError):
+            export_pio_job(tmp_path / job_id, source, items, rows, metadata, job_id, options, translator=tr)
+    assert not (tmp_path / job_id).exists()
+    assert not (tmp_path / f"{job_id}.zip").exists()
 
 
 def test_cli_missing_tenant_rejected_before_lookup_or_conversion():
@@ -132,6 +164,52 @@ def test_cli_selects_pio_and_forces_assets(tmp_path, pio_input):
     manifest = json.loads((tmp_path / "jobs" / job_id / "manifest.json").read_text("utf-8"))
     assert manifest["counts"]["assets"] == 1
     assert b'"status": "DRAFT"' in (tmp_path / "jobs" / job_id / "intents.jsonl").read_bytes()
+
+
+def test_cli_translation_rejects_v2_and_preflights_before_conversion(tmp_path):
+    from src.translation import TranslationError
+
+    with patch("main.validate_selection") as lookup:
+        with pytest.raises(SystemExit):
+            main(["--console", "1", "--sub-console", "1", "--translate"])
+        lookup.assert_not_called()
+    with (
+        patch("main.validate_selection", return_value={"console": {}}),
+        patch("main.Translator", side_effect=TranslationError("Model unavailable")),
+        patch("main.convert_docx_to_html") as convert,
+    ):
+        result = main([
+            "--console", "1", "--sub-console", "1", "--translate", "--output-format", "pio",
+            "--created-by", "Author", "--country-code", "400", "--inst-code", "1",
+            "--bank-map-code", "CAP", "--out", str(tmp_path / "work"),
+        ])
+    assert result == 2
+    convert.assert_not_called()
+    assert "Model unavailable" in (tmp_path / "work/compilation_error.json").read_text()
+
+
+def test_cli_translation_exports_both_languages(tmp_path, pio_input):
+    from tests_translation_helper import fake_translator
+
+    source, items, _, _, _, _ = pio_input
+    job_id = uuid.uuid4().hex
+    with (
+        patch("main.validate_selection", return_value={"console": {}}),
+        patch("main.Translator", return_value=fake_translator(2)) as translation,
+        patch("main.convert_docx_to_html", return_value="unused"),
+        patch("main.split_into_faq_items", return_value=items),
+    ):
+        assert main([
+            "--in", str(source), "--out", str(tmp_path / "work"),
+            "--jobs-dir", str(tmp_path / "jobs"), "--job-id", job_id,
+            "--console", "2002", "--sub-console", "32", "--output-format", "pio",
+            "--translate", "--created-by", "Author", "--country-code", "400",
+            "--inst-code", "1", "--bank-map-code", "CAP",
+        ]) == 0
+    translation.assert_called_once_with(2)
+    with zipfile.ZipFile(tmp_path / "jobs" / f"{job_id}.zip") as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["counts"] == {"intents": 2, "phrases": 4, "answers": 4, "assets": 1}
 
 
 def test_new_schemas_and_supplied_sample(pio_input, tmp_path):

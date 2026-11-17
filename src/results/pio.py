@@ -187,7 +187,7 @@ def validate_intents(intents, manifest):
         raise ValueError("PIO counts do not match intents.jsonl")
 
 
-def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id, options):
+def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id, options, *, translator=None):
     """Export only the exact portable files; source DOCX stays outside this format."""
     _validate_job_id(job_id)
     if not HEX32_RE.fullmatch(job_id):
@@ -218,6 +218,12 @@ def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id,
             "phrases": [{"lang": lang, "text": text} for text in texts],
             "answers": {str(lang): str(soup)},
         })
+    if translator is not None:
+        if translator.source_lang != lang:
+            raise ValueError("translation direction does not match the document language")
+        from src.translation import add_translations
+
+        add_translations(intents, translator)
     payload = "".join(json.dumps(intent, ensure_ascii=False, allow_nan=False) + "\n" for intent in intents).encode("utf-8")
     files = {"intents.jsonl": payload, **{f"assets/{name}": data for name, data in assets.items()}}
     manifest = {
@@ -226,7 +232,7 @@ def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "created_by": options["created_by"], "source": options["source"],
         "statuses": list(PIO_STATUSES),
-        "counts": {"intents": len(intents), "phrases": sum(len(i["phrases"]) for i in intents), "answers": len(intents), "assets": len(assets)},
+        "counts": {"intents": len(intents), "phrases": sum(len(i["phrases"]) for i in intents), "answers": sum(len(i["answers"]) for i in intents), "assets": len(assets)},
         "files": {path: {"sha256": _sha256(data), "size": len(data)} for path, data in files.items()},
     }
     validate_manifest(manifest)

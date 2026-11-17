@@ -380,10 +380,17 @@ def test_imports_inline_base64_and_redacts_portal_preview(service):
     assert payload not in page.text
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("database,status", [("oracle", "ACTIVE"), ("sql_server", "DRAFT"), ("oracle", "INACTIVE")])
-def test_pio_import_api_portal_downloads_and_compatibility(service, tmp_path, database, status):
+def test_pio_import_api_portal_downloads_and_compatibility(service, tmp_path, database, status, wrapped):
     client, _app, storage, _ = service
     job_id, package, image = _pio_package(tmp_path, database=database, status=status)
+    if wrapped:
+        output = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(package)) as source, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                target.writestr(f"{job_id}/{name}", source.read(name))
+        package = output.getvalue()
     response = _import(client, package)
     assert response.status_code == 201, response.text
     headers = {"Authorization": "Bearer read-secret"}
@@ -427,6 +434,28 @@ def test_pio_import_api_portal_downloads_and_compatibility(service, tmp_path, da
     assert "Intents in source order" in page.text
     assert "Example topic" in page.text and status in page.text
     assert "Download original DOCX" not in page.text
+
+
+def test_flat_zip_layout_is_only_allowed_for_pio_and_rejects_mixed_content(service, tmp_path):
+    client, _app, storage, _ = service
+    for package in (_package("legacy-flat"), _v2_package("v2-flat")):
+        flat = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(package)) as source, zipfile.ZipFile(flat, "w", zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                target.writestr(name.split("/", 1)[1], source.read(name))
+        response = _import(client, flat.getvalue())
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_layout"
+    _, package, _ = _pio_package(tmp_path)
+    mixed = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(package)) as source, zipfile.ZipFile(mixed, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in source.namelist():
+            target.writestr(name, source.read(name))
+        target.writestr("unexpected/manifest.json", source.read("manifest.json"))
+    response = _import(client, mixed.getvalue())
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_package"
+    assert not any((storage / "jobs").iterdir())
 
 
 def test_pio_rejects_invalid_contracts_without_publication(service, tmp_path):

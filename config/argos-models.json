@@ -1,0 +1,21 @@
+{
+  "index": "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json",
+  "models": [
+    {
+      "from_code": "en",
+      "to_code": "ar",
+      "package_version": "1.0",
+      "filename": "translate-en_ar-1_0.argosmodel",
+      "url": "https://argos-net.com/v1/translate-en_ar-1_0.argosmodel",
+      "sha256": "e2a6e84337f7ebbb55f9dc61dcba3a861c0d786ae5a46fa198fd8d6473f5c775"
+    },
+    {
+      "from_code": "ar",
+      "to_code": "en",
+      "package_version": "1.0",
+      "filename": "translate-ar_en-1_0.argosmodel",
+      "url": "https://argos-net.com/v1/translate-ar_en-1_0.argosmodel",
+      "sha256": "bc98cd4e27ca1cebfae9b7086b2ebc635e4dbed45e7cb5f0891cb7d22feacfad"
+    }
+  ]
+}

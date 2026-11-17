@@ -13,6 +13,7 @@ from src.io.docx_to_html import convert_docx_to_html
 from src.products import ProductError, validate_selection
 from src.results.exporter import create_job_bundle, export_job
 from src.results.pio import export_pio_job, pio_options
+from src.translation import Translator, TranslationError
 from src.utils.files import ensure_dir, write_text
 
 
@@ -65,6 +66,7 @@ def build_parser():
 
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
     p.add_argument("--output-format", choices=["v2", "pio"], default="v2")
+    p.add_argument("--translate", action="store_true", help="Include English and Arabic using offline Argos v1 models (PIO only)")
     p.add_argument("--package-database", choices=["oracle", "sql_server"], default="oracle")
     p.add_argument("--package-name", default=None)
     p.add_argument("--package-version", default=None)
@@ -82,6 +84,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.qmin > args.qmax:
         parser.error("--qmin must be less than or equal to --qmax")
+    if args.translate and args.output_format != "pio":
+        parser.error("--translate is supported only with --output-format pio")
     options = None
     if args.output_format == "pio":
         try:
@@ -128,6 +132,20 @@ def main(argv=None):
     logger.info("Work output directory: %s", outdir)
     logger.info("Job ID: %s", job_id)
     ensure_dir(outdir)
+
+    def compilation_failure(exc):
+        logger.error("Compilation failed: %s", exc)
+        (outdir / "compilation_error.json").write_text(
+            json.dumps({"detail": str(exc)}, ensure_ascii=False), encoding="utf-8"
+        )
+        return 2
+
+    translator = None
+    if args.translate:
+        try:
+            translator = Translator(args.lang)
+        except TranslationError as exc:
+            return compilation_failure(exc)
 
     logger.info("Converting DOCX to HTML: %s", docx_path)
     html = convert_docx_to_html(docx_path)
@@ -213,7 +231,10 @@ def main(argv=None):
             }
         )
     if args.output_format == "pio":
-        export_pio_job(job_dir, docx_path, items, qrows, metadata, job_id, options)
+        try:
+            export_pio_job(job_dir, docx_path, items, qrows, metadata, job_id, options, translator=translator)
+        except (TranslationError, ValueError) as exc:
+            return compilation_failure(exc)
     else:
         export_job(job_dir, docx_path, items, qrows, metadata, job_id)
     bundle_path = create_job_bundle(job_dir)

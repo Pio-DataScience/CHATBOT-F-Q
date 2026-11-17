@@ -1,5 +1,6 @@
 """FastAPI backend for FAQ document compilation and result publication."""
 
+import json
 import logging
 import os
 import shutil
@@ -35,6 +36,7 @@ from src.results.publisher import (
     spool_bundle,
 )
 from src.results.pio import pio_options
+from src.translation import check_translation_ready, translation_status, TranslationError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -172,6 +174,7 @@ async def compile_document(
     answers_to: str = Form(...),
     image_mode: str = Form(default="assets"),
     output_format: str = Form(default="v2"),
+    translate: bool = Form(default=False),
     package_database: str = Form(default="oracle"),
     package_name: str | None = Form(default=None),
     package_version: str | None = Form(default=None),
@@ -220,6 +223,8 @@ async def compile_document(
             )
         if output_format not in {"v2", "pio"}:
             raise HTTPException(status_code=400, detail="output_format must be v2 or pio")
+        if translate and output_format != "pio":
+            raise HTTPException(status_code=400, detail="Translation is supported only for PIO packages")
         options = None
         if output_format == "pio":
             try:
@@ -235,6 +240,11 @@ async def compile_document(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             image_mode = "assets"
+        if translate:
+            try:
+                check_translation_ready(lang)
+            except TranslationError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         job_id = uuid.uuid4().hex
         temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
@@ -292,6 +302,8 @@ async def compile_document(
         ]
         if gen_questions:
             command.append("--gen-questions")
+        if translate:
+            command.append("--translate")
         command.extend(["--output-format", output_format])
         if options is not None:
             for flag, value in (
@@ -310,6 +322,14 @@ async def compile_document(
         result = subprocess.run(command, cwd=PROJECT_ROOT, timeout=3600)
         if result.returncode != 0:
             logger.error("Compilation failed for job %s with code %d", job_id, result.returncode)
+            error_file = work_dir / "compilation_error.json"
+            if error_file.is_file():
+                try:
+                    detail = json.loads(error_file.read_text(encoding="utf-8")).get("detail")
+                    if isinstance(detail, str) and detail:
+                        raise HTTPException(status_code=422, detail=detail[:500])
+                except (OSError, ValueError):
+                    pass
             raise HTTPException(status_code=500, detail="Document compilation failed")
 
         bundle_path = jobs_dir / f"{job_id}.zip"
@@ -362,6 +382,7 @@ async def compile_document(
             "publication_status": publication_status,
             "image_mode": image_mode,
             "output_format": output_format,
+            "translated": translate,
         }
         if publication_status == "published":
             response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"
@@ -388,6 +409,12 @@ async def compile_document(
                 shutil.rmtree(job_dir, ignore_errors=True)
             if bundle_path is not None:
                 bundle_path.unlink(missing_ok=True)
+
+
+@app.get("/translation/status")
+async def get_translation_status():
+    """Optional model readiness; ordinary compiler health does not require Argos."""
+    return translation_status()
 
 
 @app.get("/health")

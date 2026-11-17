@@ -235,12 +235,37 @@ def main():
     if uploaded_file is not None:
         st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
 
-    if st.button(
+    compile_clicked = st.button(
         "Compile Document",
         type="primary",
         use_container_width=True,
         disabled=not product_enabled or console_id is None,
-    ):
+    )
+    translate_clicked = False
+    if output_format == "pio":
+        ready = False
+        if lang is None:
+            st.caption("Select the document language to check translation availability.")
+        else:
+            direction = "en-ar" if lang == 2 else "ar-en"
+            try:
+                response = requests.get(f"{API_BASE_URL}/translation/status", timeout=10)
+                response.raise_for_status()
+                state = response.json().get("directions", {}).get(direction, {})
+                ready = bool(state.get("ready"))
+                if not ready:
+                    st.warning(state.get("error") or "Translation models are not ready. Normal compilation is still available.")
+            except (requests.exceptions.RequestException, ValueError):
+                st.warning("Translation readiness is unavailable. Normal compilation is still available.")
+        st.caption(
+            "Translation retains the original and adds the other language to each intent. "
+            "Review banking terminology; text inside screenshots is not translated."
+        )
+        translate_clicked = st.button(
+            "Compile with translation", use_container_width=True,
+            disabled=not product_enabled or console_id is None or not ready,
+        )
+    if compile_clicked or translate_clicked:
         if uploaded_file is None:
             st.error("Please upload a DOCX file first")
             return
@@ -267,6 +292,7 @@ def main():
             "answers_to": answers_to,
             "image_mode": image_mode,
             "output_format": output_format,
+            "translate": translate_clicked,
             **package_fields,
             "gen_questions": gen_questions,
             "lm_base": lm_base,

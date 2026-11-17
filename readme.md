@@ -163,13 +163,14 @@ See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for the JSON and API contract.
 Select **PIO intent package** in the compilation form to export the additional `pio-chatbot-faq` format. The DOCX upload and question-generation process is unchanged. Each heading becomes a separate intent, containing the heading and generated questions as phrases and one answer for the selected language.
 
 ```text
-<package-id>/
+<package-id>.zip (contents at ZIP root)
   manifest.json
   intents.jsonl
   assets/<sha256>.<extension>  # omitted when there are no images
 ```
 
 - **Intent status** defaults to `ACTIVE`; users can select `DRAFT` or `INACTIVE`.
+- New PIO ZIPs open directly to `manifest.json`, `intents.jsonl` and `assets/`, with no wrapper folder. The importer still accepts older wrapped PIO packages; existing v1/v2 ZIP layouts are unchanged.
 - Images are normal binary files, deduplicated by SHA-256. HTML references use `cb-asset-sha:<sha256>`; Base64 is not an output option for PIO packages.
 - Package name defaults to the document filename without its extension. Version defaults to the compilation date (`YYYY.MM.DD`). Both are editable.
 - Creator, country code, institution code and bank-map code are required. No tenant values are silently assigned.
@@ -178,6 +179,30 @@ Select **PIO intent package** in the compilation form to export the additional `
 - The portable package intentionally contains no original DOCX, processing metadata or numeric database IDs. Its manifest `source` describes the database/tenant, not the uploaded file. The portal offers the ZIP, JSONL and asset downloads instead of an original-DOCX download.
 
 The receiving application's importer is responsible for assigning database IDs, attaching phrases/answers to intents and resolving asset hashes. This compiler does not write to the PIO Oracle/SQL Server tables or generate embeddings. Existing v1/v2 jobs remain readable.
+
+### Optional Offline English/Arabic Translation
+
+For PIO output, **Compile Document** retains the selected source language only. **Compile with translation** retains that language and adds the other language under the same intent key. English documents add Arabic; Arabic documents add English. Headings and generated questions are translated along with answer text. The bilingual topic uses Arabic `title` and English `title_en`, and answers use language keys `"1"` and `"2"`. The selected intent status is unchanged.
+
+Install the optional runtime and the exact v1.0 model packages once on the compiler machine:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-translation.txt
+.\.venv\Scripts\python.exe setup_argos.py --download
+.\.venv\Scripts\python.exe setup_argos.py --check
+```
+
+For offline deployment, copy both `.argosmodel` files named in `config/argos-models.json` to a local folder, then run:
+
+```powershell
+.\.venv\Scripts\python.exe setup_argos.py --from-dir "C:\path\to\model-files"
+```
+
+Setup checks the pinned SHA-256, direction and model version, and does not overwrite an unrelated existing model directory. Model version **1.0** is independent of the pinned Argos Python library version. By default, installed models live in `models/argos/` (Git-ignored); use `ARGOS_PACKAGES_DIR` to select another folder accessible to the compiler service. Models must be deployed separately on each machine. Review the model README/license and translation quality for your deployment.
+
+Compilation does not download models or call online translation services. A lightweight readiness endpoint is available at `GET /translation/status`; missing models disable the translation button without disabling normal compilation. The compiler loads/tests the native model before DOCX conversion and question generation. HTML text nodes are translated in bounded chunks, while tags, links, image references, code/preformatted blocks and explicitly non-translatable content are preserved. No auxiliary sentence-splitting model is downloaded. Text inside screenshots is **not** translated, and the original binary assets are reused rather than duplicated.
+
+Machine translations—especially financial terms and sentences split by inline formatting—require human review. Translation failures, empty translated prose or title/question length violations prevent publication of that compilation; text is not silently truncated and incomplete bilingual output is not published. Use normal compilation if translation is not desired. Optional translation does not change existing v2 behaviour or add direct database uploads.
 
 ## Team Workflow
 
@@ -206,6 +231,8 @@ For a PIO package (tenant values below are examples; replace them with your actu
 ```
 
 Use `--package-name` and `--package-version` to override the filename/date defaults, or `--package-database sql_server` for an empty schema. PIO always outputs binary assets, even if an API/CLI caller also sends `image_mode=base64`.
+
+Append `--translate` to the PIO command to include the other language using the installed Argos models. API callers send `translate=true` with `output_format=pio`; requests without it remain source-only. Translation is rejected for v2 output. The API returns HTTP 503 for unavailable models and a clear HTTP 422 error for reported translation/output validation failures, without publishing partial results.
 
 ## Verification
 

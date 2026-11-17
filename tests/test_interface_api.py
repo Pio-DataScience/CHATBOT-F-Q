@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import interface_api
 import src.products as products_module
 from src.db.product_options import ProductOptionsError
+from src.translation import TranslationError
 
 
 FORM = {
@@ -168,6 +169,54 @@ def test_compile_pio_rejects_invalid_metadata_before_subprocess(change):
             response = _compile(client, form)
     assert response.status_code in (400, 422)
     run.assert_not_called()
+
+
+def test_translation_flag_and_readiness_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    form = FORM | {"output_format": "pio", "translate": "true", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+    with TestClient(interface_api.app) as client:
+        with patch("interface_api.check_translation_ready", side_effect=TranslationError("Model not installed")), patch("interface_api.subprocess.run") as run:
+            response = _compile(client, form)
+            assert response.status_code == 503
+            assert "Model not installed" in response.json()["detail"]
+            run.assert_not_called()
+        with patch("interface_api.check_translation_ready") as check, patch("interface_api.subprocess.run", side_effect=_successful_subprocess) as run:
+            response = _compile(client, form)
+            assert response.status_code == 200
+            assert response.json()["translated"] is True
+            check.assert_called_once_with(2)
+            assert "--translate" in run.call_args.args[0]
+        with patch("interface_api.subprocess.run") as run:
+            response = _compile(client, FORM | {"translate": "true"})
+            assert response.status_code == 400
+            run.assert_not_called()
+
+
+def test_translation_runtime_failure_returns_clear_error_and_never_publishes(tmp_path, monkeypatch):
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    form = FORM | {"output_format": "pio", "translate": "true", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+
+    def failed(command, **kwargs):
+        work = Path(command[command.index("--out") + 1])
+        work.mkdir(parents=True)
+        (work / "compilation_error.json").write_text('{"detail":"Translated phrase exceeds field limit"}')
+        return SimpleNamespace(returncode=2)
+
+    with patch("interface_api.check_translation_ready"), patch("interface_api.subprocess.run", side_effect=failed), patch("interface_api.publish_bundle") as publish:
+        with TestClient(interface_api.app) as client:
+            response = _compile(client, form)
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Translated phrase exceeds field limit"
+    publish.assert_not_called()
+
+
+def test_translation_status_does_not_change_compiler_health():
+    status = {"directions": {"en-ar": {"ready": False, "error": "Model unavailable"}}}
+    with patch("interface_api.translation_status", return_value=status):
+        with TestClient(interface_api.app) as client:
+            assert client.get("/translation/status").json() == status
+            assert client.get("/health").status_code == 200
 
 
 def test_static_product_console_and_subconsole_options():
