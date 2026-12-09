@@ -14,6 +14,116 @@ from src.translation import TranslationError
 from terms_helpers import docx_bytes
 
 
+def test_hybrid_preview_extracts_both_originals_without_translation_models(tmp_path):
+    from hybrid_helpers import write_docx
+    en = write_docx(tmp_path / "en.docx", [(1, "Account Overview", "English content"), (7, "Query Method", "Query")])
+    ar = write_docx(tmp_path / "ar.docx", [(1, "حساب Account Overview", "المحتوى العربي")])
+    with patch("interface_api.check_translation_ready", side_effect=AssertionError("Not needed")):
+        with TestClient(interface_api.app) as client:
+            response = client.post("/hybrid/preview", files={"english_file": (en.name, en.read_bytes()), "arabic_file": (ar.name, ar.read_bytes())})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert set(data["document_hashes"]) == {"1", "2"}
+    assert sum(len(d["sections"]) for d in data["documents"]) == 3
+    assert len(data["matches"]) == 1
+
+
+def _run_hybrid_cli(command, **kwargs):
+    from main import main
+    from hybrid_helpers import fake_translator
+    with patch("main.validate_selection", return_value={"console": {}}), patch("src.faq.hybrid.Translator", side_effect=lambda lang, **opts: fake_translator(lang)):
+        return SimpleNamespace(returncode=main(command[2:]))
+
+
+def test_hybrid_compile_api_spools_report_metadata_and_zip_without_eager_model_checks(tmp_path, monkeypatch):
+    from hybrid_helpers import write_docx
+    from src.results.metadata import read_bundle_metadata
+    from src.results.report import read_report, report_path
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    en = write_docx(tmp_path / "en.docx", [(1, "Account Overview", "English original"), (2, "Exclusive Operation", "Only English")])
+    ar = write_docx(tmp_path / "ar.docx", [(1, "حساب Account Overview", "الأصل العربي")])
+    form = FORM | {"processing_mode": "hybrid", "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+    with patch("interface_api.subprocess.run", side_effect=_run_hybrid_cli), patch("interface_api.check_translation_ready", side_effect=AssertionError("Not needed eagerly")):
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"english_file": (en.name, en.read_bytes()), "arabic_file": (ar.name, ar.read_bytes())})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["compilation_mode"] == "hybrid"
+    assert body["summary"]["source_sections"] == 3
+    assert body["summary"]["unmatched_intents"] == 1
+    bundle = tmp_path / "output" / "spool" / f"{body['job_id']}.zip"
+    assert bundle.exists() and report_path(bundle).exists()
+    assert read_report(bundle, read_bundle_metadata(bundle))
+    assert not (tmp_path / "output" / "work" / body["job_id"]).exists()
+
+
+def test_hybrid_api_failed_generation_retains_all_sections_and_returns_actionable_report(tmp_path, monkeypatch):
+    from hybrid_helpers import write_docx
+    from main import main
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    en = write_docx(tmp_path / "en.docx", [(1, "Only English", "English answer")])
+    form = FORM | {"processing_mode": "hybrid", "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+
+    def run(command, **kwargs):
+        with patch("main.validate_selection", return_value={"console": {}}), patch("src.faq.hybrid.Translator", side_effect=TranslationError("Model unavailable")):
+            return SimpleNamespace(returncode=main(command[2:]))
+    with patch("interface_api.subprocess.run", side_effect=run), patch("interface_api.publish_bundle") as publish:
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"english_file": (en.name, en.read_bytes())})
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert body["processing_report"]["summary"]["all_source_sections_accounted_for"] is True
+    assert body["processing_report"]["sections"][0]["answers"]["1"]["origin"] == "translation_failed"
+    assert (tmp_path / "output" / "failed" / f"{body['job_id']}.processing.json").exists()
+    publish.assert_not_called()
+
+
+def test_hybrid_api_rejects_stale_review_without_starting_compilation(tmp_path):
+    from hybrid_helpers import write_docx
+    en = write_docx(tmp_path / "en.docx", [(1, "Only English", "English")])
+    form = FORM | {"processing_mode": "hybrid", "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP", "hybrid_document_hashes": '{"2":"old"}'}
+    with patch("interface_api.subprocess.run") as run:
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"english_file": (en.name, en.read_bytes())})
+    assert response.status_code == 400
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("interruption, expected_status", [("timeout", 504), ("unexpected_exit", 500)])
+def test_hybrid_api_retains_inventory_checkpoint_after_interruption(tmp_path, monkeypatch, interruption, expected_status):
+    import subprocess
+    from hybrid_helpers import write_docx
+    from main import main
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    en = write_docx(tmp_path / "en.docx", [(1, "First topic", "First answer"), (2, "Second topic", "Second answer")])
+    form = FORM | {"processing_mode": "hybrid", "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+    def run(command, **kwargs):
+        with patch("main.validate_selection", return_value={"console": {}}), patch("src.faq.hybrid.Translator", side_effect=KeyboardInterrupt):
+            try:
+                main(command[2:])
+            except KeyboardInterrupt:
+                if interruption == "timeout":
+                    raise subprocess.TimeoutExpired(command, timeout=3600)
+                return SimpleNamespace(returncode=1)
+        raise AssertionError("Test compiler was not interrupted")
+    with patch("interface_api.subprocess.run", side_effect=run), patch("interface_api.publish_bundle") as publish:
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"english_file": (en.name, en.read_bytes())})
+    assert response.status_code == expected_status, response.text
+    body = response.json()
+    report = body["processing_report"]
+    assert report["status"] == "interrupted"
+    assert len(report["sections"]) == 2
+    assert all(row["answers"]["1"]["origin"] == "pending_translation" for row in report["sections"])
+    retained = tmp_path / "output" / "failed" / f"{body['job_id']}.processing.json"
+    assert json.loads(retained.read_text(encoding="utf-8")) == report
+    assert not list((tmp_path / "output" / "jobs").glob("*.zip"))
+    publish.assert_not_called()
+
+
 FORM = {
     "product": "BANKBI",
     "console_id": "2002",

@@ -48,7 +48,7 @@ def load_subconsole_options(product, console_id):
         return []
 
 
-def compile_document(file, params):
+def compile_document(file, params, *, english_file=None, arabic_file=None):
     """Send a document and compilation parameters to the API."""
     try:
         files = {
@@ -57,6 +57,9 @@ def compile_document(file, params):
                 file.getvalue(),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
+        } if params.get("processing_mode") != "hybrid" else {
+            key: (upload.name, upload.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            for key, upload in (("english_file", english_file), ("arabic_file", arabic_file)) if upload is not None
         }
         response = requests.post(
             f"{API_BASE_URL}/compile",
@@ -71,7 +74,16 @@ def compile_document(file, params):
     except requests.exceptions.RequestException as exc:
         st.error(f"Compilation failed: {exc}")
         if exc.response is not None:
-            st.error(f"Details: {exc.response.text}")
+            try:
+                payload = exc.response.json()
+                report = payload.get("processing_report")
+                if report:
+                    st.session_state["last_processing_report"] = report
+                    st.error(f"Details: {payload.get('detail', 'Hybrid processing failed; see the section report below.')}")
+                else:
+                    st.error(f"Details: {exc.response.text}")
+            except (ValueError, AttributeError):
+                st.error(f"Details: {exc.response.text}")
     return None
 
 
@@ -93,6 +105,44 @@ def analyze_document_names(file, *, use_ai, lm_base, lm_model):
 
 def reset_name_review():
     st.session_state["names_reviewed"] = False
+
+
+def preview_hybrid_documents(english, arabic, use_ai, lm_base, lm_model):
+    try:
+        response = requests.post(
+            f"{API_BASE_URL}/hybrid/preview",
+            files={key: (file.name, file.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                   for key, file in (("english_file", english), ("arabic_file", arabic)) if file is not None},
+            data={"use_ai": use_ai, "lm_base": lm_base, "lm_model": lm_model}, timeout=600,
+        )
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        st.error("Could not prepare the source alignment preview.")
+        if isinstance(exc, requests.RequestException) and exc.response is not None:
+            st.error(exc.response.text)
+        return None
+
+
+def show_processing_report(report):
+    from src.results.report import answer_label
+    st.subheader("Section source and translation report")
+    st.write(report.get("summary", {"status": report.get("status")}))
+    if report.get("status") != "complete":
+        st.warning("No partial bilingual package was published. All source sections remain in this report. Fix/retry failed translations or question generation and compile again.")
+    rows = []
+    for section in report.get("sections", []):
+        rows.append({
+            "English topic": section.get("sources", {}).get("2", {}).get("heading", "—"),
+            "Arabic topic": section.get("sources", {}).get("1", {}).get("heading", "—"),
+            "Status": section.get("status"),
+            "Arabic origin": answer_label(section.get("answers", {}).get("1", {}), 1),
+            "English origin": answer_label(section.get("answers", {}).get("2", {}), 2),
+            "Warnings": "; ".join(section.get("warnings", [])), "Errors": "; ".join(section.get("errors", [])),
+        })
+    st.dataframe(rows, hide_index=True)
+    st.download_button("Download processing report", json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"),
+                       file_name=f"{report.get('job_id', 'hybrid')}.processing.json", mime="application/json")
 
 
 def main():
@@ -118,6 +168,8 @@ def main():
         st.error(f"API health check failed: {exc}")
         return
 
+    mode_label = st.selectbox("Document processing mode", ["Single document (existing pipeline)", "Hybrid bilingual sources"])
+    hybrid = mode_label == "Hybrid bilingual sources"
     col1, col2 = st.columns([1, 1])
     with col1:
         st.subheader("Document Metadata")
@@ -188,7 +240,7 @@ def main():
 
         language = st.selectbox(
             "Document/source language", ["-- Select Language --", "English", "Arabic"]
-        )
+        ) if not hybrid else "English"
         if language == "Arabic":
             lang, answers_to = 1, "AR"
         elif language == "English":
@@ -199,7 +251,7 @@ def main():
     with col2:
         st.subheader("Output Format")
         format_label = st.selectbox(
-            "Result package format", ["Existing v2 results", "PIO intent package"]
+            "Result package format", ["PIO intent package"] if hybrid else ["Existing v2 results", "PIO intent package"]
         )
         output_format = "pio" if format_label == "PIO intent package" else "v2"
         package_fields = {}
@@ -207,9 +259,12 @@ def main():
         translation_fallback = "none"
         if output_format == "pio":
             st.caption("One intent per heading, with questions and an answer for the selected language.")
-            outputs = st.selectbox("Requested output languages", ["Source language only", "English + Arabic"])
-            translate = outputs == "English + Arabic"
-            if translate:
+            if hybrid:
+                st.info("Both languages: original answers for confirmed matches; Argos/local-model translation for every unmatched section. Either original file may be omitted.")
+            else:
+                outputs = st.selectbox("Requested output languages", ["Source language only", "English + Arabic"])
+                translate = outputs == "English + Arabic"
+            if translate or hybrid:
                 use_fallback = st.checkbox("Use local AI fallback for untranslated content", value=True)
                 translation_fallback = "lmstudio" if use_fallback else "none"
                 st.caption("Fallback uses the Model API URL and Model below. Only failed text segments are sent there. No cloud service is used unless you configure one.")
@@ -261,32 +316,84 @@ def main():
         lm_model = st.text_input("Model", value="qwen/qwen3-8b")
 
     st.markdown("---")
-    uploaded_file = st.file_uploader("Choose a DOCX file", type=["docx"])
+    english_file = st.file_uploader("English original DOCX (optional)", type=["docx"]) if hybrid else None
+    arabic_file = st.file_uploader("Arabic original DOCX (optional)", type=["docx"]) if hybrid else None
+    uploaded_file = (english_file if english_file is not None else arabic_file) if hybrid else st.file_uploader("Choose a DOCX file", type=["docx"])
     if uploaded_file is not None:
         st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
-    fingerprint = hashlib.sha256(uploaded_file.getvalue()).hexdigest() if uploaded_file is not None else None
+    source_hashes = {lang: hashlib.sha256(file.getvalue()).hexdigest() for lang, file in (("2", english_file), ("1", arabic_file)) if file is not None}
+    fingerprint = hashlib.sha256(json.dumps(source_hashes, sort_keys=True).encode()).hexdigest() if hybrid else hashlib.sha256(uploaded_file.getvalue()).hexdigest() if uploaded_file is not None else None
     if st.session_state.get("terminology_document") != fingerprint:
-        for key in ("name_candidates", "approved_name_candidates", "manual_preserve_terms", "names_reviewed"):
+        for key in ("name_candidates", "approved_name_candidates", "manual_preserve_terms", "names_reviewed", "hybrid_preview", "hybrid_matches", "hybrid_alignment_approved", "last_processing_report"):
             st.session_state.pop(key, None)
         st.session_state["terminology_document"] = fingerprint
     approved_terms = []
     names_reviewed = False
-    if translate:
+    alignment_review = ""
+    if hybrid:
+        st.subheader("Source alignment (optional review)")
+        st.caption("Section numbers alone are never used to pair topics. Without a review, only conservative source-label matches are used; all other sections are translated, not discarded.")
+        use_ai_alignment = st.checkbox("Suggest additional topic matches with local AI", value=False)
+        if st.button("Preview source alignment", disabled=uploaded_file is None):
+            with st.spinner("Extracting both outlines and preparing topic matches..."):
+                preview = preview_hybrid_documents(english_file, arabic_file, use_ai_alignment, lm_base, lm_model)
+            if preview and preview.get("document_hashes") == source_hashes:
+                st.session_state["hybrid_preview"] = preview
+                st.session_state["hybrid_matches"] = preview.get("matches", []) + preview.get("proposals", [])
+                st.session_state["hybrid_alignment_approved"] = False
+                for warning in preview.get("warnings", []):
+                    st.warning(warning)
+        preview = st.session_state.get("hybrid_preview")
+        if preview:
+            sections = {s["id"]: s for d in preview["documents"] for s in d["sections"]}
+            current_matches = st.session_state.get("hybrid_matches", [])
+            st.dataframe([{"English": sections[m["english_id"]]["heading"], "Arabic": sections[m["arabic_id"]]["heading"], "Evidence": m.get("method", "manual")} for m in current_matches], hide_index=True)
+            with st.expander("Original outlines and section excerpts"):
+                st.json(preview["documents"])
+            english_ids = [s["id"] for d in preview["documents"] if d["lang"] == 2 for s in d["sections"]]
+            arabic_ids = [s["id"] for d in preview["documents"] if d["lang"] == 1 for s in d["sections"]]
+            if english_ids and arabic_ids:
+                label = lambda key: "Translate instead (no confirmed match)" if key is None else f"{sections[key].get('number') or key}: {sections[key]['heading']}"
+                english_choice = st.selectbox("English section to match", english_ids, format_func=label)
+                arabic_choice = st.selectbox("Arabic counterpart", [None, *arabic_ids], format_func=label)
+                if st.button("Set or remove topic match"):
+                    current_matches = [m for m in current_matches if m["english_id"] != english_choice and (arabic_choice is None or m["arabic_id"] != arabic_choice)]
+                    if arabic_choice is not None:
+                        current_matches.append({"english_id": english_choice, "arabic_id": arabic_choice, "method": "user_confirmed"})
+                    st.session_state["hybrid_matches"] = current_matches
+                    st.session_state["hybrid_alignment_approved"] = False
+                    st.rerun()
+            approved_alignment = st.checkbox("I approve these topic matches; unmatched sections will be translated", key="hybrid_alignment_approved")
+            if approved_alignment:
+                alignment_review = json.dumps({"document_hashes": source_hashes, "matches": [{k: m[k] for k in ("english_id", "arabic_id")} for m in current_matches]})
+            if st.button("Clear review and use automatic matching"):
+                st.session_state.pop("hybrid_preview", None)
+                st.session_state.pop("hybrid_matches", None)
+                st.rerun()
+    if translate or hybrid:
         st.subheader("Document-specific names")
         st.caption("Optional: suggest names, review the evidence, and explicitly select names to preserve. Nothing is approved automatically. Do not select ordinary labels or sentences.")
         use_ai_names = st.checkbox("Use local AI to suggest additional names", value=False)
         st.caption("AI suggestions send sampled document excerpts to the Model API URL above. Offline suggestions require no model server.")
         if st.button("Suggest names from this document", disabled=uploaded_file is None):
             with st.spinner("Finding candidate names for review..."):
-                result = analyze_document_names(uploaded_file, use_ai=use_ai_names, lm_base=lm_base, lm_model=lm_model)
-            if result:
-                if result.get("document_sha256") != fingerprint:
+                name_inputs = [f for f in (english_file, arabic_file) if f is not None] if hybrid else [uploaded_file]
+                candidates, warnings, valid = {}, [], True
+                for original in name_inputs:
+                    result = analyze_document_names(original, use_ai=use_ai_names, lm_base=lm_base, lm_model=lm_model)
+                    if not result or result.get("document_sha256") != hashlib.sha256(original.getvalue()).hexdigest():
+                        valid = False
+                        break
+                    candidates.update({item["text"]: item for item in result.get("candidates", [])})
+                    warnings.extend(result.get("warnings", []))
+            if valid:
+                if not hybrid and result.get("document_sha256") != fingerprint:
                     st.error("Name suggestions do not match this upload. Please retry.")
                 else:
-                    st.session_state["name_candidates"] = result.get("candidates", [])
+                    st.session_state["name_candidates"] = list(candidates.values())
                     st.session_state["approved_name_candidates"] = []
                     st.session_state["names_reviewed"] = False
-                    for warning in result.get("warnings", []):
+                    for warning in warnings:
                         st.warning(warning)
         candidates = st.session_state.get("name_candidates", [])
         if candidates:
@@ -327,7 +434,7 @@ def main():
             "Translation retains the original and adds the other language to each intent. "
             "Review banking terminology; text inside screenshots is not translated."
         )
-    if lang is not None:
+    if lang is not None and not hybrid:
         st.info(f"Output: {language} original" + (f" + {'Arabic' if lang == 2 else 'English'} translation" if translate else " only (no translation requested)"))
     compile_clicked = st.button(
         "Compile Document", type="primary", use_container_width=True,
@@ -336,6 +443,9 @@ def main():
     if compile_clicked:
         if uploaded_file is None:
             st.error("Please upload a DOCX file first")
+            return
+        if hybrid and st.session_state.get("hybrid_preview") and not alignment_review:
+            st.error("Approve the reviewed topic matches, or clear the review to use conservative automatic matching.")
             return
         if language == "-- Select Language --":
             st.error("Please select a document language")
@@ -365,8 +475,11 @@ def main():
             "output_format": output_format,
             "translate": translate,
             "translation_fallback": translation_fallback,
+            "processing_mode": "hybrid" if hybrid else "single",
+            "alignment_review": alignment_review,
+            "hybrid_document_hashes": json.dumps(source_hashes) if hybrid else "{}",
             "preserve_terms": json.dumps(approved_terms, ensure_ascii=True),
-            "terminology_document_sha256": fingerprint if approved_terms else "",
+            "terminology_document_sha256": fingerprint if approved_terms and not hybrid else "",
             **package_fields,
             "gen_questions": gen_questions,
             "lm_base": lm_base,
@@ -376,9 +489,11 @@ def main():
             "q_max_words": q_max_words,
         }
         with st.spinner("Processing document. This may take several minutes."):
-            result = compile_document(uploaded_file, params)
+            result = compile_document(uploaded_file, params, english_file=english_file, arabic_file=arabic_file) if hybrid else compile_document(uploaded_file, params)
 
         if result:
+            if result.get("processing_report"):
+                st.session_state["last_processing_report"] = result["processing_report"]
             job_id = result.get("job_id", "Unknown")
             publication_status = result.get("publication_status", "pending")
             st.success("Document compiled successfully")
@@ -394,6 +509,8 @@ def main():
                     "The result is safely queued on the API server and will be retried "
                     "when the results service is available."
                 )
+    if hybrid and st.session_state.get("last_processing_report"):
+        show_processing_report(st.session_state["last_processing_report"])
 
 
 if __name__ == "__main__":

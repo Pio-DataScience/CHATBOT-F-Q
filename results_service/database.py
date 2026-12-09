@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
     UNIQUE(job_id, path)
 );
 CREATE INDEX IF NOT EXISTS artifacts_job_idx ON artifacts(job_id, id);
+CREATE TABLE IF NOT EXISTS processing_reports (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+    report_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_events (
     id INTEGER PRIMARY KEY,
     occurred_at TEXT NOT NULL,
@@ -81,7 +86,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_events(occurred_at DESC);
 """
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def utc_now() -> str:

@@ -95,7 +95,7 @@ Local endpoints:
 - Results API documentation: `http://localhost:8100/docs`
 - Results service health: `http://localhost:8100/health`
 
-LM Studio is required only when AI question generation is selected. Its OpenAI-compatible API defaults to `http://localhost:1234/v1`.
+LM Studio is needed for selected AI question generation, AI review suggestions, or local-model translation fallback. Its OpenAI-compatible API defaults to `http://localhost:1234/v1`.
 
 ## Product Options
 
@@ -227,6 +227,31 @@ PIO v1 ZIP contents remain unchanged. The compiler writes a sibling `<job-id>.me
 
 When names are approved, catalog metadata additionally includes `terminology: {source_sha256, approved_terms, policy: "user_approved"}` for audit. Publication retries retain this audit alongside the bound ZIP. Deploy the updated results service as well as the compiler/API/GUI before using approved names; older service versions do not understand the optional terminology metadata extension. The portable ZIP/PIO manifest is still unchanged.
 
+### Hybrid bilingual sources (PIO)
+
+Use this mode when the English and Arabic manuals differ. Neither file needs editing, and either language document may be omitted.
+
+1. Select **Hybrid bilingual sources**, choose the product/console, and fill in the required PIO tenant/creator fields.
+2. Upload the **English original DOCX** and/or **Arabic original DOCX** in their language-specific slots.
+3. Optionally click **Preview source alignment**. Review the outlines/excerpts and set or remove one-to-one topic matches. Section numbers alone never establish a match. Optional local-AI suggestions are proposals only; approve the reviewed mapping before compiling, or clear it to use conservative automatic matching.
+4. Optionally review **Document-specific names** across the supplied files. Approvals and mappings are bound to both file hashes and reset when either upload changes; names are not installed in a global registry.
+5. Choose whether to generate alternative questions. For matched topics, each language's questions are generated from its own original. For unmatched topics, source questions are generated first, then the heading, questions and answer are translated.
+6. Compile and inspect/download the **Section source and translation report**. Original answers retain the converter-supported HTML formatting, tables and images from their respective documents. Distinct language-specific images remain distinct; identical bytes are deduplicated. English labels already in an Arabic original are retained, not retranslated.
+
+Automatic matching uses English labels embedded in Arabic headings and parent context; ambiguous topics remain unmatched. Every recognized source section appears exactly once: a confirmed pair becomes one intent; every unpaired section becomes its own bilingual intent through fallback translation. Content embedded inside a broader section is not automatically split into paragraph-span matches. Headings at levels 1–9 and automatic Word numbering are recognized. Styled cached TOC entries are excluded; excluded front-matter node counts are explicit in each document's extraction report. A document without recognized headings is retained as one section using its filename as the title. Unsupported/ambiguous boundaries stop extraction rather than accepting a partial outline.
+
+Automatic labels must have the same normalized significant English words; partial or extended labels require review rather than an automatic match.
+
+Each language indicator distinguishes **original source**, **document not supplied — machine-translated**, and **no confirmed matching section in supplied document — machine-translated**. The JSON report also records translation engines, matches, source IDs, warnings, errors and coverage totals. Script/coverage validation does not prove semantic translation quality: review real model output, particularly financial terminology and screenshots (no OCR).
+
+Translation initializes only when an unmatched section needs it. Fully matched jobs require no Argos runtime. Hybrid mode with **Use local AI fallback for untranslated content** enabled can use the configured model even if Argos is unavailable; API/CLI must explicitly opt in to `lmstudio`. Without a usable engine, failures remain visible and no partial bilingual ZIP is published. Requested question-generation failures also block publication. Empty container headings are retained and flagged, without invented answer text or questions.
+
+Successful hybrid jobs keep three files together outside the strict PIO v1 ZIP: `<job>.zip`, `<job>.metadata.json`, and `<job>.processing.json`. Publication first imports the ZIP, then uploads the checksum-bound report. If report publication fails, the portal marks indicators pending and the three-file spool is retained; `retry_results.py` attaches the report even when the ZIP was already imported. Failed section processing returns HTTP 422 with `job_id` and `processing_report`; a timeout after inventory creation returns HTTP 504 with an interrupted checkpoint. Reports are retained under `output/failed/`. Fix model/settings or the reviewed mapping and recompile with the original uploads; compilation retries start a new job (not automatic section-level resume). Extraction errors before an inventory exists return an error without claiming complete coverage.
+
+**Deploy/restart all three services together.** Back up the results catalog first. Results-service startup migrates SQLite in place to schema version **4**, adding `processing_reports`; existing packages/ZIPs remain unchanged. Older results services do not support hybrid metadata/report publication.
+
+Hybrid API clients send multipart `POST /hybrid/preview` with optional `english_file`/`arabic_file`, `use_ai`, `lm_base`, and `lm_model`. To compile, send `POST /compile` with `processing_mode=hybrid`, `output_format=pio`, the same language-specific file slots and normal product/PIO settings. Do not use the single `file` slot. Optional `alignment_review` is a JSON string containing `{document_hashes, matches}`; matches contain only `english_id`/`arabic_id`. Optional `preserve_terms` approvals require `hybrid_document_hashes` (a JSON object keyed by language ID) matching all supplied files. `translate=true` is unnecessary: hybrid output is always bilingual. See [`RESULTS_CONTRACT.md`](RESULTS_CONTRACT.md) for report endpoints and provenance fields.
+
 ## Team Workflow
 
 1. An operator uploads a DOCX through the compiler GUI.
@@ -265,6 +290,14 @@ For local-model recovery of failed segments, also append:
 
 For explicitly approved document names, create a UTF-8 JSON array file (for example `["YourProduct Collections®"]`) and append `--preserve-terms-file path\to\approved-names.json`. These names are source-validated, not installed globally. Keep the generated `.metadata.json` alongside its ZIP when publishing so the approval audit survives retries.
 
+Hybrid example (replace tenant/console values with your actual selection):
+
+```powershell
+.\.venv\Scripts\python.exe main.py --processing-mode hybrid --english-in "english.docx" --arabic-in "arabic.docx" --out output\work\hybrid --jobs-dir output\jobs --product BANKBI --console 2002 --sub-console 32 --output-format pio --created-by "Your name" --country-code 400 --inst-code 1 --bank-map-code CAP --translation-fallback lmstudio --lm-base http://localhost:1234/v1 --lm-model qwen/qwen3-8b
+```
+
+Omit either input flag for a single-original hybrid job. Add `--gen-questions` for native alternative questions and `--alignment-file reviewed-alignment.json` for an explicitly reviewed, hash-bound mapping from the preview. `--limit` is rejected in hybrid mode so sections cannot be silently skipped. CLI diagnostics remain in the selected `--out` folder, including `processing_report.json` on section failures. Keep both generated sidecars alongside the ZIP when publishing/retrying.
+
 ## Verification
 
 ```powershell
@@ -284,4 +317,4 @@ Back up the complete directory configured by `RESULTS_STORAGE_DIR` while the ser
 - Pending bundles can also be retried directly with `.\.venv\Scripts\python.exe retry_results.py`.
 - If portal login is unavailable, create or list accounts with `python -m results_service.cli`.
 - If product console options do not load, validate `config/products.json`, verify `DB_DSN`, `DB_USER`, and `DB_PASS`, and confirm that the Oracle user can read the configured tables.
-- If AI alternatives fail, verify LM Studio is running and the selected model is loaded. The job still contains the original heading question.
+- If AI alternatives fail, verify LM Studio is running and the selected model is loaded. Source-only single-document jobs retain the heading; bilingual/hybrid jobs fail visibly instead of publishing missing requested questions.

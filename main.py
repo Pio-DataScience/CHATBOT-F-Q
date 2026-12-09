@@ -32,6 +32,10 @@ def positive_int(value):
 def build_parser():
     p = argparse.ArgumentParser("DOCX to FAQ JSON job export")
     p.add_argument("--in", dest="docx", default="EN_doc.docx", help="Input DOCX")
+    p.add_argument("--processing-mode", choices=["single", "hybrid"], default="single")
+    p.add_argument("--english-in", help="English original DOCX for hybrid mode")
+    p.add_argument("--arabic-in", help="Arabic original DOCX for hybrid mode")
+    p.add_argument("--alignment-file", help="JSON document_hashes/matches explicitly reviewed for hybrid mode")
     p.add_argument("--out", dest="outdir", default="out", help="Work output folder")
     p.add_argument(
         "--mode",
@@ -86,15 +90,26 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    hybrid = args.processing_mode == "hybrid"
+    if hybrid:
+        if args.output_format != "pio" or not (args.english_in or args.arabic_in):
+            parser.error("Hybrid mode requires PIO output and at least one original-language DOCX")
+        if args.limit is not None:
+            parser.error("Hybrid mode does not support --limit: every source section must be accounted for")
+        args.docx = args.english_in or args.arabic_in
+        args.lang = 2 if args.english_in else 1
+        args.answers_to = "OTH" if args.lang == 2 else "AR"
+    elif args.english_in or args.arabic_in or args.alignment_file:
+        parser.error("Original-language inputs/alignment require --processing-mode hybrid")
     if args.qmin > args.qmax:
         parser.error("--qmin must be less than or equal to --qmax")
     if args.translate and args.output_format != "pio":
         parser.error("--translate is supported only with --output-format pio")
-    if args.translation_fallback != "none" and not args.translate:
+    if args.translation_fallback != "none" and not (args.translate or hybrid):
         parser.error("--translation-fallback requires --translate")
     approved_terms = []
     if args.preserve_terms_file:
-        if not args.translate:
+        if not (args.translate or hybrid):
             parser.error("--preserve-terms-file requires --translate")
         try:
             terms_path = Path(args.preserve_terms_file)
@@ -156,6 +171,30 @@ def main(argv=None):
             json.dumps({"detail": str(exc)}, ensure_ascii=False), encoding="utf-8"
         )
         return 2
+
+    if hybrid:
+        from src.faq.hybrid import compile_hybrid
+        try:
+            alignment = None
+            if args.alignment_file:
+                path = Path(args.alignment_file)
+                if path.stat().st_size > 2 * 1024 * 1024:
+                    raise ValueError("Alignment file is too large")
+                alignment = json.loads(path.read_text(encoding="utf-8"))
+            result = compile_hybrid(
+                paths={lang: Path(path) for lang, path in ((1, args.arabic_in), (2, args.english_in)) if path},
+                work_dir=outdir, job_dir=job_dir, job_id=job_id, options=options,
+                console=args.console, subconsole=args.sub_console, gen_questions=args.gen_questions,
+                lm_base=args.lm_base, lm_model=args.lm_model, qmin=args.qmin, qmax=args.qmax,
+                q_max_words=args.q_max_words, translation_fallback=args.translation_fallback,
+                preserve_terms=approved_terms, alignment=alignment,
+            )
+            if not result["success"]:
+                return compilation_failure(result["detail"])
+            logger.info("Hybrid compilation completed: %s", result["report"]["summary"])
+            return 0
+        except (OSError, ValueError, TranslationError) as exc:
+            return compilation_failure(exc)
 
     translator = None
     if args.translate:

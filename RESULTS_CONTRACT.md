@@ -30,9 +30,9 @@ New PIO ZIPs have no wrapper directory. The importer also accepts previously gen
 
 ### Intent Mapping
 
-- One document heading becomes one intent. Repeated headings remain separate intents.
+- In single-document mode, one document heading becomes one intent. Repeated headings remain separate intents. Hybrid mode uses a union of both outlines as described below.
 - `key` is a fresh 32-character lowercase hexadecimal UUID for each compilation. It maps to `PIO_CHATBOT_INTENT.INTENT_KEY`, not the numeric primary key.
-- Without translation, `title` is the heading (non-empty, at most 500 characters). English documents also populate `title_en` with that heading; Arabic documents leave `title_en` null. With optional Argos translation, `title` contains Arabic and `title_en` contains English, retaining the original heading in its corresponding language field. No cross-document language merging is performed.
+- Without translation, `title` is the heading (non-empty, at most 500 characters). English documents also populate `title_en` with that heading; Arabic documents leave `title_en` null. With optional translation, `title` contains Arabic and `title_en` contains English, retaining the original heading in its corresponding language field. Cross-document merging is available only in explicit hybrid mode.
 - `category` defaults to null. `status` defaults to `ACTIVE` but can be selected as `DRAFT` or `INACTIVE` for the compilation.
 - `console_code` and `sub_console_code` retain the validated product selection, including existing BANKBI composite-code encoding and BPM sub-console `0` behaviour.
 - `phrases` contains the heading followed by generated alternatives, each with numeric `lang` and non-empty `text` of at most 1000 characters. It maps to `PIO_CHATBOT_PHRASE`.
@@ -103,6 +103,47 @@ For user-approved names, the sidecar/header may additionally contain `terminolog
 PIO catalog responses expose `source_language`, `content_languages`, `translation_requested`, and `translation_status`. When trusted compilation provenance is supplied, legacy `language` is the selected source-language ID as a string, even for bilingual jobs. Language filters additionally match `content_languages`; the portal labels original/translated languages explicitly. For packages without provenance, available language IDs are inferred from answers/phrases, but source/request/status remain unknown (`null`/`unknown`); legacy `language` remains its existing single-phrase-language inference. Existing catalog entries have available languages backfilled from their stored intents on service startup without inventing source direction or changing artifacts.
 
 `GET /translation/status` reports optional readiness by direction; it does not connect to a business database or download models. `setup_argos.py` is the explicit online/offline provisioning step, with pinned archive SHA-256 values in `config/argos-models.json`. Ordinary compiler health and existing result APIs do not depend on translation being installed.
+
+### Hybrid Compilation and Processing Reports
+
+Hybrid compilation does **not** extend the portable PIO v1 schemas. The ZIP still contains only the declared manifest, JSONL and binary assets. No source documents or provenance fields are added to intents/manifest.
+
+Compiler API:
+
+- `POST /hybrid/preview`: multipart optional `english_file` and `arabic_file` (at least one DOCX), optional `use_ai=false`, `lm_base`, `lm_model`. Returns `document_hashes` keyed by string language ID, document inventories/excerpts/extraction diagnostics, conservative `matches`, review-only `proposals`, and `warnings`. No translation runtime is required for extraction/automatic matching.
+- `POST /compile`: `processing_mode=hybrid`, `output_format=pio`, optional language-specific files (at least one), normal product/console/PIO options, question settings, and optional `translation_fallback=lmstudio`. The single `file` slot and non-PIO output are rejected. `translate` is not needed. The CLI equivalents are `--processing-mode hybrid`, `--english-in`, `--arabic-in`; `--limit` is rejected.
+- Optional `alignment_review` is the JSON string `{"document_hashes":{"1":"<sha256>","2":"<sha256>"},"matches":[{"english_id":"2:p000001","arabic_id":"1:p000002"}]}` (include only supplied document hashes). Mappings must be one-to-one and reference current source IDs. Explicit empty `matches` translates all sections separately. Without a review, only conservative automatic matches apply; AI proposals are never automatically applied. CLI uses `--alignment-file` with this object.
+- Optional `preserve_terms` uses the existing explicit-approval limits and source validation. In hybrid mode, approvals require `hybrid_document_hashes` containing all current upload hashes instead of the single-document `terminology_document_sha256`. CLI source-validates `--preserve-terms-file` against the union of the originals.
+
+A matched pair contributes one intent with independently authoritative original-language headings/answers/images and native questions. Each unpaired section contributes its own intent with source content plus translation of heading/questions/answer. Uncertain boundaries are not forced into a match. Original English labels in Arabic originals are retained; this does not relax machine-translation coverage validation. Each source section must be used exactly once. Supported HTML formatting/tables are retained, images from both originals are preserved and identical bytes share assets. Screenshot text is not translated. Empty container headings remain visible with warnings; requested question generation applies to nonempty sections.
+
+Hybrid extraction recognizes Word heading levels 1–9 and automatic numbering; styled cached TOC entries and front matter before the first heading are explicitly counted as excluded. No-heading documents are kept whole as one source section. Unsupported/ambiguous section boundaries fail closed, rather than publishing a partial extraction. Full semantic fidelity and pixel-perfect Word formatting are not guaranteed by conversion or language validation.
+
+Hybrid metadata is a separate exact variant of the external `.metadata.json`/`X-Compilation-Metadata` contract:
+
+- `job_id`, `bundle_sha256`, `compilation_mode="hybrid"`;
+- `source_language`: the single supplied language ID, or `null` for both originals; `source_languages`: sorted supplied IDs; `content_languages=[1,2]`;
+- `translation_requested`: whether any unmatched intent required translation; `translation_status`: `complete` if so, otherwise `not_requested`;
+- `source_documents`: `{lang, filename, sha256, sections_count}` per supplied document;
+- `processing_report`: `{sha256, size}` binding the exact UTF-8 report bytes (maximum 8 MiB);
+- `summary`: `source_sections`, `intents`, `matched_intents`, `unmatched_intents`, `failed_intents`, `all_source_sections_accounted_for`.
+
+For a successful job, `failed_intents=0`, `intents=matched_intents+unmatched_intents`, and `source_sections=2*matched_intents+unmatched_intents`. Metadata remains within the existing 4096-character header limit. Catalog responses additionally expose `compilation_mode`, `source_languages`, `source_documents`, `summary`, and `processing_report_url`; job detail exposes `processing_report_status=available|pending`. Legacy `language` is `bilingual` when both originals were supplied, or the single source ID otherwise. Existing single-document provenance remains unchanged.
+
+The sibling `<job-id>.processing.json` declares `format="faq-hybrid-processing/1"`, identity/bundle hash, status, document/section inventory, approved-name audit, and a per-intent `sections` array. Rows identify sources, alignment method, processing status, warnings/errors, and both answer origins. Original answers use `origin=document` and `source_section_id`; generated counterparts use `origin=translated`, `from_language`, accepted `engines` (`argos`, `local_model`, `glossary` as applicable), optional configured model, and `missing_source=document_not_supplied|no_confirmed_counterpart`. These reasons are displayed in the GUI and authenticated portal. Failed/checkpoint reports use `translation_failed` or `pending_translation` where applicable and are not publishable as complete. Engine tracking covers the section's translated title/phrases/answer and is empty if no segment needed an engine (e.g. protected content).
+
+Results-service report endpoints:
+
+```text
+POST /api/v1/jobs/{job_id}/processing-report  # publish bearer token; raw JSON bytes
+GET  /api/v1/jobs/{job_id}/processing-report  # read bearer token or authenticated portal session
+```
+
+Upload requires the imported job's declared checksum/size, matching bundle identity, exact exported intent keys, all source sections accounted for exactly once, complete origins/status, and matching metadata sources/summary. Successful upload returns HTTP 200 and is idempotent for the bound bytes. Read returns the exact JSON attachment; HTTP 404 means the report is not yet available. Import commits the ZIP before the separate report upload; until the report arrives the portal explicitly shows indicators pending, not guessed provenance. Publisher retries keep ZIP, metadata and report together and retry the report after an already-imported ZIP returns HTTP 409. Downloads never mutate the ZIP.
+
+Section generation/translation failures return HTTP 422 with `detail`, `job_id`, and the complete `processing_report`; no partial ZIP is published. A compiler timeout after inventory creation returns HTTP 504 with an interrupted report, retaining pending sections. API failure/checkpoint reports are saved under `output/failed/<job-id>.processing.json`; CLI retains `processing_report.json` under `--out`. Extraction failures before an inventory exists cannot claim coverage. Retry compilation with the original files after correcting model/settings/review: it creates a new job and does not automatically resume only failed sections. Publication retries, in contrast, reuse the completed ZIP/keys and all sidecars.
+
+Fully matched compilation needs no translation runtime. Gap translation initializes lazily; explicitly enabled hybrid local-model fallback may work without Argos installed. Without an available validated translation, the job fails visibly. Deploy the compiler, GUI and results service together; results-service startup migrates SQLite to schema version 4 with a `processing_reports` table, without rewriting existing artifacts. Back up the catalog before upgrading.
 
 ## Version 2 Package Layout
 

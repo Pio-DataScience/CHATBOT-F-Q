@@ -142,6 +142,8 @@ def _language_label(row: sqlite3.Row) -> str:
     if row["schema_version"] != PIO_CATALOG_VERSION:
         return row["language"] or "Unknown"
     metadata = json.loads(row["compilation_metadata_json"])
+    if metadata.get("compilation_mode") == "hybrid":
+        return "Arabic + English — hybrid originals/translated gaps"
     names = {1: "Arabic", 2: "English"}
     source = metadata.get("source_language")
     languages = metadata.get("content_languages", [])
@@ -180,6 +182,9 @@ def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> d
             "source": manifest["source"], "counts": manifest["counts"],
         })
         provenance = json.loads(row["compilation_metadata_json"])
+        if provenance.get("compilation_mode") == "hybrid":
+            value.update({k: provenance[k] for k in ("compilation_mode", "source_languages", "source_documents", "summary")})
+            value["processing_report_url"] = f"/api/v1/jobs/{row['job_id']}/processing-report"
         if "terminology" in provenance:
             value["terminology"] = provenance["terminology"]
         value.update({
@@ -575,6 +580,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row["schema_version"] == PIO_CATALOG_VERSION:
             result_heading = "Intents in source order"
             cards = []
+            from src.results.report import answer_label
+            with db.connect() as connection:
+                stored_report = connection.execute("SELECT report_json FROM processing_reports WHERE job_id = ?", (job_id,)).fetchone()
+            report = json.loads(stored_report["report_json"]) if stored_report else None
+            provenance_rows = {r["intent_key"]: r for r in report["sections"]} if report else {}
+            if json.loads(row["compilation_metadata_json"]).get("compilation_mode") == "hybrid":
+                if report:
+                    artifact_items += f"<li><a href='/api/v1/jobs/{quote(job_id, safe='')}/processing-report'>Download source/translation processing report</a></li>"
+                else:
+                    cards.append("<p class='card'>Hybrid source indicators are pending processing-report publication; publication retry will attach the report.</p>")
             for intent in _load_intents(settings, row):
                 phrases = "".join(
                     f"<li>Language {p['lang']}: {html.escape(p['text'])}</li>"
@@ -582,7 +597,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 answers = "".join(
                     f"<h4>Answer — language {html.escape(lang)}</h4>"
-                    f"<p>{html.escape(_plain_html(answer))}</p>"
+                    + (f"<p><strong>{html.escape(answer_label(provenance_rows[intent['key']]['answers'][lang], lang))}</strong></p>" if intent["key"] in provenance_rows else "")
+                    + f"<p>{html.escape(_plain_html(answer))}</p>"
                     f"<details><summary>HTML source</summary><pre>{html.escape(answer)}</pre></details>"
                     for lang, answer in intent["answers"].items()
                 )
@@ -769,7 +785,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = _job_row(db, job_id)
         if row is None:
             raise HTTPException(404, "Job not found")
-        return _job_json(row, _artifacts(db, job_id))
+        value = _job_json(row, _artifacts(db, job_id))
+        if value.get("compilation_mode") == "hybrid":
+            with db.connect() as connection:
+                available = connection.execute("SELECT 1 FROM processing_reports WHERE job_id = ?", (job_id,)).fetchone()
+            value["processing_report_status"] = "available" if available else "pending"
+        return value
+
+    @app.post("/api/v1/jobs/{job_id}/processing-report")
+    async def publish_processing_report(job_id: str, request: Request):
+        import hashlib
+        from src.results.report import MAX_REPORT_BYTES, validate_report
+        identity = _require_api(request, db, "publish")
+        row = _job_row(db, job_id)
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        metadata = json.loads(row["compilation_metadata_json"])
+        descriptor = metadata.get("processing_report")
+        if metadata.get("compilation_mode") != "hybrid" or not descriptor:
+            raise HTTPException(409, "This job does not declare a processing report")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > min(MAX_REPORT_BYTES, descriptor["size"]):
+                raise HTTPException(413, "Processing report exceeds its declared size")
+            body.extend(chunk)
+        try:
+            if len(body) != descriptor["size"] or hashlib.sha256(body).hexdigest() != descriptor["sha256"]:
+                raise ValueError("Processing report checksum/size mismatch")
+            text = bytes(body).decode("utf-8")
+            report = validate_report(json.loads(text), job_id=job_id, bundle_sha256=metadata["bundle_sha256"],
+                                     intent_keys=[i["key"] for i in _load_intents(settings, row)], complete=True)
+            sources = [{k: d[k] for k in ("lang", "filename", "sha256")} | {"sections_count": len(d["sections"])} for d in report["documents"]]
+            if sources != metadata["source_documents"] or report.get("summary") != metadata["summary"]:
+                raise ValueError("Processing report source/summary provenance mismatch")
+            from src.terminology import validate_terms
+            terminology = report.get("terminology", {})
+            if terminology.get("policy") != "user_approved":
+                raise ValueError("Invalid processing-report terminology policy")
+            validate_terms(terminology.get("approved_terms"))
+        except (ValueError, UnicodeError, KeyError, TypeError) as exc:
+            raise PackageError("invalid_processing_report", str(exc)) from exc
+        with db.connect() as connection:
+            connection.execute("INSERT INTO processing_reports(job_id, report_json, received_at) VALUES (?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET report_json=excluded.report_json", (job_id, text, utc_now()))
+            db.audit(connection, "job.processing_report", actor_type="token", actor_id=identity.id, job_id=job_id, remote_ip=_client_ip(request))
+            connection.commit()
+        return {"job_id": job_id, "status": "available"}
+
+    @app.get("/api/v1/jobs/{job_id}/processing-report")
+    async def get_processing_report(job_id: str, request: Request):
+        from fastapi.responses import Response
+        _require_api(request, db, "read", allow_session=True)
+        if _job_row(db, job_id) is None:
+            raise HTTPException(404, "Job not found")
+        with db.connect() as connection:
+            report = connection.execute("SELECT report_json FROM processing_reports WHERE job_id = ?", (job_id,)).fetchone()
+        if report is None:
+            raise HTTPException(404, "Processing report is not available yet")
+        return Response(content=report["report_json"].encode("utf-8"), media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{job_id}.processing.json"'})
 
     @app.get("/api/v1/jobs/{job_id}/manifest")
     async def api_manifest(job_id: str, request: Request):

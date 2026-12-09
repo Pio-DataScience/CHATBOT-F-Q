@@ -224,6 +224,15 @@ def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id,
         from src.translation import add_translations
 
         add_translations(intents, translator)
+    publish_pio_intents(job_dir, job_id, intents, assets, options)
+    return intents
+
+
+def publish_pio_intents(job_dir, job_id, intents, assets, options):
+    """Shared atomic writer for single-source and hybrid bilingual intents."""
+    job_dir = Path(job_dir)
+    if not HEX32_RE.fullmatch(job_id) or job_dir.name != job_id or job_dir.exists():
+        raise ValueError("PIO job directory must be new and named after package_id")
     payload = "".join(json.dumps(intent, ensure_ascii=False, allow_nan=False) + "\n" for intent in intents).encode("utf-8")
     files = {"intents.jsonl": payload, **{f"assets/{name}": data for name, data in assets.items()}}
     manifest = {
@@ -249,4 +258,3 @@ def export_pio_job(job_dir, source_docx, items, question_rows, metadata, job_id,
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return intents

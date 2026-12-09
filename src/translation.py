@@ -237,15 +237,31 @@ def _load_model(model_path: str):
 
 
 class Translator:
-    def __init__(self, source_lang: int, *, fallback=None, preserve_terms=()):
+    def __init__(self, source_lang: int, *, fallback=None, preserve_terms=(), allow_model_unavailable=False):
+        if type(source_lang) is not int or source_lang not in LANGUAGES:
+            raise TranslationError("Translation requires language 1 (Arabic) or 2 (English)")
         self._preserve_terms = validate_terms(list(preserve_terms) if isinstance(preserve_terms, tuple) else preserve_terms)
-        model = check_translation_ready(source_lang)
         self.source_lang = source_lang
         self.target_lang = 3 - source_lang
-        self._translator = _load_model(str(model))
+        try:
+            model = check_translation_ready(source_lang)
+            self._translator = _load_model(str(model))
+        except TranslationError:
+            if not (allow_model_unavailable and fallback is not None):
+                raise
+            self._translator = None
         self._cache = {}
         self._fallback = fallback
         self._rules = translation_rules()
+        self._cache_engines = {}
+        self._trace_engines = set()
+
+    def reset_trace(self):
+        self._trace_engines = set()
+
+    @property
+    def trace_engines(self):
+        return sorted(getattr(self, "_trace_engines", set()))
 
     def text(self, value: str, *, _protected_spans=()) -> str:
         if not isinstance(value, str):
@@ -271,15 +287,18 @@ class Translator:
                 restore_terms(core, tokens), tuple((core.index(token), term) for token, term in tokens.items())
             )
             if cache_key not in self._cache:
+                engine = None
                 # Mixed-language documents can already contain target-language
                 # prose, or only protected identifiers. Do not translate it twice.
                 if not language_issue(core, self.target_lang, chunk_rules):
                     result = core
                 elif core in glossary:
                     result = glossary[core]
+                    engine = "glossary"
                 else:
                     try:
                         result = self._translator.translate(core)
+                        engine = "argos"
                     except Exception:
                         result = None
                 issue = _result_issue(core, result, self.target_lang, chunk_rules)
@@ -290,12 +309,20 @@ class Translator:
                             f"Translation validation failed ({issue}). Enable the local AI fallback or review document-specific names; no bilingual package was published."
                         )
                     result = fallback.translate(core, self.source_lang, self.target_lang, chunk_rules)
+                    engine = "local_model"
                     issue = _result_issue(core, result, self.target_lang, chunk_rules)
                     if issue:
                         raise TranslationError(f"Fallback returned invalid target-language text ({issue}); no bilingual package was published.")
                 if len(self._cache) >= 4096:
                     self._cache.clear()
+                    getattr(self, "_cache_engines", {}).clear()
                 self._cache[cache_key] = restore_terms(result.strip(), tokens)
+                if not hasattr(self, "_cache_engines"):
+                    self._cache_engines = {}
+                self._cache_engines[cache_key] = {engine} if engine else set()
+            if not hasattr(self, "_trace_engines"):
+                self._trace_engines = set()
+            self._trace_engines.update(getattr(self, "_cache_engines", {}).get(cache_key, set()))
             output.append(leading + self._cache[cache_key] + trailing)
         return "".join(output)
 

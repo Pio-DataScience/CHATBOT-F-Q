@@ -251,7 +251,7 @@ def test_migrates_existing_v1_catalog_in_place(tmp_path: Path):
         assert row["product"] is None
         assert row["answers_count"] is None
         assert row["compilation_metadata_json"] == "{}"
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         indexes = {item[1] for item in connection.execute("PRAGMA index_list(jobs)")}
         assert "jobs_product_dimensions_idx" in indexes
 
@@ -571,6 +571,40 @@ def test_pio_retains_document_term_approval_audit_without_changing_downloads(ser
     assert (storage / "bundles" / f"{job_id}.zip").read_bytes() == package
     manifest = json.loads((storage / "jobs" / job_id / "manifest.json").read_text(encoding="utf-8"))
     assert "terminology" not in manifest
+
+
+def test_hybrid_report_is_authenticated_bound_and_visible_per_intent(service, tmp_path):
+    from hybrid_helpers import compile_fixture
+    from src.results.metadata import METADATA_HEADER, read_bundle_metadata
+    from src.results.report import report_path
+    client, app, storage, _ = service
+    result, _ = compile_fixture(tmp_path, extra=True)
+    bundle = result["bundle"]
+    metadata = read_bundle_metadata(bundle)
+    headers = {"Authorization": "Bearer publish-secret", "Content-Type": "application/zip", METADATA_HEADER: json.dumps(metadata)}
+    imported = client.post('/api/v1/jobs/import', content=bundle.read_bytes(), headers=headers)
+    assert imported.status_code == 201, imported.text
+    job_id = bundle.stem
+    read_headers = {"Authorization": "Bearer read-secret"}
+    job = client.get(f'/api/v1/jobs/{job_id}', headers=read_headers).json()
+    assert job['source_languages'] == [1, 2] and job['language'] == 'bilingual'
+    assert job['processing_report_status'] == 'pending'
+    endpoint = f'/api/v1/jobs/{job_id}/processing-report'
+    assert client.get(endpoint).status_code == 401
+    assert client.post(endpoint, content=report_path(bundle).read_bytes(), headers=read_headers).status_code == 401
+    assert client.post(endpoint, content=report_path(bundle).read_bytes() + b' ', headers={"Authorization": "Bearer publish-secret"}).status_code == 413
+    posted = client.post(endpoint, content=report_path(bundle).read_bytes(), headers={"Authorization": "Bearer publish-secret"})
+    assert posted.status_code == 200, posted.text
+    assert client.post(endpoint, content=report_path(bundle).read_bytes(), headers={"Authorization": "Bearer publish-secret"}).status_code == 200
+    assert client.get(endpoint, headers=read_headers).content == report_path(bundle).read_bytes()
+    assert client.get(f'/api/v1/jobs/{job_id}', headers=read_headers).json()['processing_report_status'] == 'available'
+    assert (storage / 'bundles' / f'{job_id}.zip').read_bytes() == bundle.read_bytes()
+    _login(client, 'reader', 'reader password long')
+    page = client.get(f'/results/{job_id}').text
+    assert 'no confirmed matching section' in page and 'machine-translated' in page
+    assert 'original source' in page and 'Download source/translation processing report' in page
+    with app.state.db.connect() as connection:
+        assert connection.execute('SELECT COUNT(*) FROM processing_reports WHERE job_id = ?', (job_id,)).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("change", [

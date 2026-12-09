@@ -39,7 +39,8 @@ from src.results.publisher import (
 )
 from src.results.pio import pio_options
 from src.translation import check_translation_ready, translation_status, TranslationError
-from src.results.metadata import metadata_path, write_bundle_metadata
+from src.results.metadata import metadata_path, read_bundle_metadata, write_bundle_metadata
+from src.results.report import MAX_REPORT_BYTES, report_path, write_json
 from src.terminology import document_text, suggest_terms, validate_terms, validate_terms_in_text
 
 
@@ -136,6 +137,58 @@ async def analyze_translation_terms(
         await file.close()
 
 
+async def _save_hybrid_inputs(english_file, arabic_file, temporary):
+    paths, hashes = {}, {}
+    for lang, upload in ((2, english_file), (1, arabic_file)):
+        if upload is None:
+            continue
+        name = Path((upload.filename or "").replace("\\", "/")).name
+        if not name or Path(name).suffix.lower() != ".docx":
+            raise HTTPException(status_code=400, detail="Hybrid originals must be DOCX files")
+        path = Path(temporary) / str(lang) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _, hashes[str(lang)] = await _save_upload(upload, path)
+        paths[lang] = path
+    if not paths:
+        raise HTTPException(status_code=400, detail="Upload an English and/or Arabic original document")
+    return paths, hashes
+
+
+def _retain_hybrid_checkpoint(work_dir, job_id, status):
+    """Keep an atomic source inventory even if the compiler exits unexpectedly."""
+    if work_dir is None:
+        return None
+    checkpoint = Path(work_dir) / "processing_report.json"
+    if not checkpoint.is_file() or checkpoint.stat().st_size > MAX_REPORT_BYTES:
+        return None
+    report = json.loads(checkpoint.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("job_id") != job_id:
+        raise ValueError("Hybrid checkpoint identity does not match this job")
+    report["status"] = status
+    write_json(PROJECT_ROOT / "output" / "failed" / f"{job_id}.processing.json", report)
+    return report
+
+
+@app.post("/hybrid/preview")
+async def preview_hybrid(
+    english_file: UploadFile | None = File(default=None), arabic_file: UploadFile | None = File(default=None),
+    use_ai: bool = Form(default=False), lm_base: str = Form(default="http://localhost:1234/v1"), lm_model: str = Form(default=""),
+):
+    from src.faq.documents import extract_document
+    from src.faq.alignment import preview_alignment
+    try:
+        with tempfile.TemporaryDirectory(prefix="faq-hybrid-preview-") as temporary:
+            paths, _ = await _save_hybrid_inputs(english_file, arabic_file, temporary)
+            documents = [await run_in_threadpool(extract_document, path, lang) for lang, path in sorted(paths.items())]
+            return await run_in_threadpool(preview_alignment, documents, use_ai=use_ai, base_url=lm_base, model=lm_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        for upload in (english_file, arabic_file):
+            if upload is not None:
+                await upload.close()
+
+
 @app.get("/")
 async def root():
     return {
@@ -205,12 +258,17 @@ async def get_subconsole_options(product: str, console_id: int):
 
 @app.post("/compile")
 async def compile_document(
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None),
+    english_file: UploadFile | None = File(default=None),
+    arabic_file: UploadFile | None = File(default=None),
+    processing_mode: str = Form(default="single"),
+    alignment_review: str = Form(default=""),
+    hybrid_document_hashes: str = Form(default="{}"),
     product: str = Form(...),
     console_id: int = Form(...),
     sub_console_id: int = Form(...),
-    lang: int = Form(...),
-    answers_to: str = Form(...),
+    lang: int | None = Form(default=None),
+    answers_to: str | None = Form(default=None),
     image_mode: str = Form(default="assets"),
     output_format: str = Form(default="v2"),
     translate: bool = Form(default=False),
@@ -238,7 +296,21 @@ async def compile_document(
     job_dir = None
     bundle_path = None
     artifacts_secured = False
+    uploads = [u for u in (file, english_file, arabic_file) if u is not None]
+    hybrid = processing_mode == "hybrid"
     try:
+        if processing_mode not in {"single", "hybrid"}:
+            raise HTTPException(status_code=400, detail="processing_mode must be single or hybrid")
+        if hybrid:
+            if file is not None or not (english_file or arabic_file) or output_format != "pio":
+                raise HTTPException(status_code=400, detail="Hybrid mode requires PIO output and English/Arabic input slots, not the single-file slot")
+            file = english_file if english_file is not None else arabic_file
+            lang = 2 if english_file is not None else 1
+            answers_to = "OTH" if lang == 2 else "AR"
+        elif english_file is not None or arabic_file is not None or alignment_review:
+            raise HTTPException(status_code=400, detail="Paired inputs/alignment require hybrid mode")
+        if file is None or lang is None or answers_to is None:
+            raise HTTPException(status_code=400, detail="A document, source language and answer target are required")
         try:
             validate_selection(product, console_id, sub_console_id)
         except (
@@ -267,13 +339,13 @@ async def compile_document(
             raise HTTPException(status_code=400, detail="output_format must be v2 or pio")
         if translate and output_format != "pio":
             raise HTTPException(status_code=400, detail="Translation is supported only for PIO packages")
-        if translation_fallback not in {"none", "lmstudio"} or (translation_fallback != "none" and not translate):
+        if translation_fallback not in {"none", "lmstudio"} or (translation_fallback != "none" and not (translate or hybrid)):
             raise HTTPException(status_code=400, detail="translation_fallback must be none, or lmstudio with translate=true")
         try:
             if len(preserve_terms) > 10000:
                 raise ValueError("Approved names exceed the per-upload size limit")
             approved_terms = validate_terms(json.loads(preserve_terms))
-            if approved_terms and (not translate or not terminology_document_sha256):
+            if approved_terms and not hybrid and (not translate or not terminology_document_sha256):
                 raise ValueError("Approved names require translation and the SHA-256 of the reviewed document")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc) if not isinstance(exc, json.JSONDecodeError) else "preserve_terms must be a JSON array of approved names") from exc
@@ -292,7 +364,7 @@ async def compile_document(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             image_mode = "assets"
-        if translate:
+        if translate and not hybrid:
             try:
                 check_translation_ready(lang)
             except TranslationError as exc:
@@ -300,13 +372,31 @@ async def compile_document(
 
         job_id = uuid.uuid4().hex
         temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
-        source_path = temp_dir / safe_filename
-        size, source_digest = await _save_upload(file, source_path)
-        if terminology_document_sha256 and terminology_document_sha256 != source_digest:
+        reviewed = None
+        if hybrid:
+            hybrid_paths, source_hashes = await _save_hybrid_inputs(english_file, arabic_file, temp_dir)
+            source_path = hybrid_paths[lang]
+            source_digest = source_hashes[str(lang)]
+            size = sum(p.stat().st_size for p in hybrid_paths.values())
+            try:
+                expected_hashes = json.loads(hybrid_document_hashes)
+                if (approved_terms or expected_hashes) and expected_hashes != source_hashes:
+                    raise ValueError("Documents changed after review; review the current English/Arabic files")
+                if len(alignment_review) > 2 * 1024 * 1024:
+                    raise ValueError("Alignment review is too large")
+                reviewed = json.loads(alignment_review) if alignment_review else None
+                if reviewed is not None and (not isinstance(reviewed, dict) or reviewed.get("document_hashes") != source_hashes):
+                    raise ValueError("Alignment review does not match these documents")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid or stale hybrid review: " + str(exc)) from exc
+        else:
+            source_path = temp_dir / safe_filename
+            size, source_digest = await _save_upload(file, source_path)
+        if not hybrid and terminology_document_sha256 and terminology_document_sha256 != source_digest:
             raise HTTPException(status_code=400, detail="The document changed after terminology review; review names for the current upload")
         if approved_terms:
             try:
-                validate_terms_in_text(approved_terms, document_text(source_path))
+                validate_terms_in_text(approved_terms, "\n".join(document_text(p) for p in hybrid_paths.values()) if hybrid else document_text(source_path))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         logger.info("Received DOCX for job %s (%d bytes)", job_id, size)
@@ -352,13 +442,21 @@ async def compile_document(
         ]
         if gen_questions:
             command.append("--gen-questions")
-        if translate:
+        if hybrid:
+            command.extend(["--processing-mode", "hybrid", "--translation-fallback", translation_fallback])
+            for source_lang, path in hybrid_paths.items():
+                command.extend(["--english-in" if source_lang == 2 else "--arabic-in", str(path)])
+            if reviewed is not None:
+                alignment_file = temp_dir / "alignment-review.json"
+                alignment_file.write_text(json.dumps(reviewed), encoding="utf-8")
+                command.extend(["--alignment-file", str(alignment_file)])
+        elif translate:
             command.append("--translate")
             command.extend(["--translation-fallback", translation_fallback])
-            if approved_terms:
-                terms_file = temp_dir / "approved-names.json"
-                terms_file.write_text(json.dumps(approved_terms, ensure_ascii=False), encoding="utf-8")
-                command.extend(["--preserve-terms-file", str(terms_file)])
+        if approved_terms:
+            terms_file = temp_dir / "approved-names.json"
+            terms_file.write_text(json.dumps(approved_terms, ensure_ascii=False), encoding="utf-8")
+            command.extend(["--preserve-terms-file", str(terms_file)])
         command.extend(["--output-format", output_format])
         if options is not None:
             for flag, value in (
@@ -382,17 +480,27 @@ async def compile_document(
                 try:
                     detail = json.loads(error_file.read_text(encoding="utf-8")).get("detail")
                     if isinstance(detail, str) and detail:
+                        if hybrid:
+                            failed_report = _retain_hybrid_checkpoint(work_dir, job_id, "failed")
+                            if failed_report is not None:
+                                return JSONResponse(status_code=422, content={"detail": detail[:500], "job_id": job_id, "processing_report": failed_report})
                         raise HTTPException(status_code=422, detail=detail[:500])
                 except (OSError, ValueError):
                     pass
+            if hybrid:
+                checkpoint = _retain_hybrid_checkpoint(work_dir, job_id, "interrupted")
+                if checkpoint is not None:
+                    return JSONResponse(status_code=500, content={"detail": "Hybrid compiler exited unexpectedly; source coverage report retained for retry", "job_id": job_id, "processing_report": checkpoint})
             raise HTTPException(status_code=500, detail="Document compilation failed")
 
         bundle_path = jobs_dir / f"{job_id}.zip"
         if not bundle_path.is_file():
             raise HTTPException(status_code=500, detail="Compilation did not produce a result bundle")
-        if output_format == "pio":
+        if output_format == "pio" and not hybrid:
             terminology = {"source_sha256": source_digest, "approved_terms": approved_terms, "policy": "user_approved"} if approved_terms else None
             write_bundle_metadata(bundle_path, lang, translate, terminology=terminology)
+        hybrid_metadata = read_bundle_metadata(bundle_path) if hybrid else None
+        processing_report = json.loads(report_path(bundle_path).read_text(encoding="utf-8")) if hybrid else None
 
         spool_dir = PROJECT_ROOT / "output" / "spool"
         publication_status = "pending"
@@ -448,18 +556,27 @@ async def compile_document(
         }
         if publication_status == "published":
             response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"
+        if hybrid:
+            response.update({k: hybrid_metadata[k] for k in ("source_language", "source_languages", "content_languages", "translation_requested", "translation_status", "compilation_mode", "summary")})
+            response["translated"] = hybrid_metadata["translation_requested"]
+            response["processing_report"] = processing_report
         return response
     except HTTPException:
         raise
     except subprocess.TimeoutExpired as exc:
         logger.error("Compilation timed out")
+        if hybrid and work_dir is not None:
+            report = _retain_hybrid_checkpoint(work_dir, job_id, "interrupted")
+            if report is not None:
+                return JSONResponse(status_code=504, content={"detail": "Hybrid compilation timed out; source coverage report retained for retry", "job_id": report["job_id"], "processing_report": report})
         raise HTTPException(status_code=504, detail="Compilation timed out") from exc
     except Exception as exc:
         logger.exception("Compilation error")
         raise HTTPException(status_code=500, detail="Compilation error") from exc
     finally:
         try:
-            await file.close()
+            for upload in uploads:
+                await upload.close()
         except Exception as exc:
             logger.warning("Could not close uploaded file: %s", exc)
         if temp_dir is not None:
@@ -472,6 +589,7 @@ async def compile_document(
             if bundle_path is not None:
                 bundle_path.unlink(missing_ok=True)
                 metadata_path(bundle_path).unlink(missing_ok=True)
+                report_path(bundle_path).unlink(missing_ok=True)
 
 
 @app.get("/translation/status")

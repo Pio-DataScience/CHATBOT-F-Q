@@ -763,7 +763,9 @@ def import_package(
                         raise ValueError("Every intent must contain all requested answer and phrase languages")
             if list(package.content_languages) != provenance["content_languages"]:
                 raise ValueError("Compilation metadata languages do not match the package")
-            package.language = str(provenance["source_language"])
+            package.language = "bilingual" if provenance["source_language"] is None else str(provenance["source_language"])
+            if provenance.get("compilation_mode") == "hybrid" and provenance["summary"]["intents"] != package.manifest["counts"]["intents"]:
+                raise ValueError("Hybrid report summary does not match exported intent counts")
         except ValueError as exc:
             raise PackageError("invalid_compilation_metadata", str(exc)) from exc
     final_job = settings.jobs_dir / package.job_id

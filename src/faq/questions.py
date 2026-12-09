@@ -223,7 +223,7 @@ def html_to_compact_text(answer_html: str, max_chars: int = 15000) -> str:
 
 def generate_questions_for_items(
     items, lm_client, qmin=3, qmax=8, max_words=12, limit=None,
-    source_lang=None, strict=False, preserve_terms=(),
+    source_lang=None, strict=False, preserve_terms=(), native_source=False,
 ):
     """
     Generate alternative questions for FAQ items using LLM.
@@ -276,20 +276,27 @@ def generate_questions_for_items(
             logger.debug("Compacted text: %d characters", len(compact))
             
             messages = build_question_messages(
-                heading, compact, qmin, qmax, max_words, source_lang=source_lang, preserve_terms=preserve_terms
+                heading, compact, qmin, qmax, max_words, source_lang=source_lang, preserve_terms=preserve_terms,
+                native_source=native_source,
             )
             logger.debug("Built %d messages for LLM", len(messages))
 
             logger.info("→ Requesting question generation from LLM (with auto-retry)")
             
             # LLM client will handle retries internally
-            content = lm_client.chat(messages, max_tokens=256)
+            token_budget = max(512, min(4096, qmax * max_words * 6 + 128)) if native_source else 256
+            content = lm_client.chat(messages, max_tokens=token_budget)
 
             logger.debug("→ Parsing LLM response for alternatives")
             alternatives = parse_alternatives(content, qmin, qmax, max_words)
             if source_lang in (1, 2):
                 from src.translation import language_issue_for_terms
-                if any(language_issue_for_terms(text, source_lang, preserve_terms) for text in alternatives):
+                from src.faq.native import native_question_issue
+                if native_source:
+                    invalid = any(native_question_issue(text, source_lang, heading + "\n" + compact) for text in alternatives)
+                else:
+                    invalid = any(language_issue_for_terms(text, source_lang, preserve_terms) for text in alternatives)
+                if invalid:
                     raise ValueError("Generated alternatives do not match the selected source language")
             successful += 1
 
