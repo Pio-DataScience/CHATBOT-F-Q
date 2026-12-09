@@ -1,4 +1,6 @@
 from pathlib import Path
+import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,6 +11,7 @@ import interface_api
 import src.products as products_module
 from src.db.product_options import ProductOptionsError
 from src.translation import TranslationError
+from terms_helpers import docx_bytes
 
 
 FORM = {
@@ -128,6 +131,90 @@ def _compile(client, form=FORM):
         data=form,
         files={"file": ("manual.docx", b"PK\x03\x04source", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
     )
+
+
+def test_term_analysis_is_document_bound_offline_and_does_not_compile():
+    source = docx_bytes("Use the FutureDesk Collections® application.", "Add Flag")
+    with patch("interface_api.subprocess.run") as run, patch("src.terminology.request_json") as model:
+        with TestClient(interface_api.app) as client:
+            response = client.post("/translation/terms", files={"file": ("manual.docx", source)})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["document_sha256"] == hashlib.sha256(source).hexdigest()
+    assert "FutureDesk Collections®" in [item["text"] for item in data["candidates"]]
+    assert "approved_terms" not in data
+    run.assert_not_called()
+    model.assert_not_called()
+
+
+def test_term_analysis_ai_failure_keeps_manual_and_offline_review_available():
+    from src.llm.structured import ModelResponseError
+
+    source = docx_bytes("Use FutureDesk®.")
+    with patch("src.terminology.request_json", side_effect=ModelResponseError("model request timed out")):
+        with TestClient(interface_api.app) as client:
+            response = client.post("/translation/terms", files={"file": ("manual.docx", source)}, data={"use_ai": "true"})
+    assert response.status_code == 200
+    assert response.json()["warnings"]
+    assert response.json()["candidates"]
+
+
+def test_term_analysis_rejects_invalid_and_oversized_uploads(monkeypatch):
+    with TestClient(interface_api.app) as client:
+        assert client.post("/translation/terms", files={"file": ("manual.txt", b"text")}).status_code == 400
+        assert client.post("/translation/terms", files={"file": ("manual.docx", b"invalid")}).status_code == 400
+        monkeypatch.setattr(interface_api, "MAX_DOCX_BYTES", 2)
+        assert client.post("/translation/terms", files={"file": ("manual.docx", b"toolarge")}).status_code == 413
+
+
+def test_compile_passes_only_explicit_reviewed_names_and_audits_them(tmp_path, monkeypatch):
+    from src.results.metadata import read_bundle_metadata
+
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    source = docx_bytes("Use the FutureDesk Collections® application.")
+    digest = hashlib.sha256(source).hexdigest()
+    form = FORM | {
+        "output_format": "pio", "translate": "true", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP",
+        "preserve_terms": json.dumps(["FutureDesk Collections®"]), "terminology_document_sha256": digest,
+    }
+    captured = []
+
+    def run(command, **kwargs):
+        terms_file = Path(command[command.index("--preserve-terms-file") + 1])
+        captured.extend(json.loads(terms_file.read_text(encoding="utf-8")))
+        return _successful_subprocess(command, **kwargs)
+
+    with patch("interface_api.check_translation_ready"), patch("interface_api.subprocess.run", side_effect=run):
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"file": ("manual.docx", source)})
+    assert response.status_code == 200, response.text
+    assert captured == ["FutureDesk Collections®"]
+    bundle = tmp_path / "output" / "spool" / f"{response.json()['job_id']}.zip"
+    assert read_bundle_metadata(bundle)["terminology"] == {
+        "source_sha256": digest, "approved_terms": captured, "policy": "user_approved",
+    }
+
+
+@pytest.mark.parametrize("change", [
+    {"terminology_document_sha256": "0" * 64},
+    {"terminology_document_sha256": ""},
+    {"preserve_terms": '["NotInThisDocument"]'},
+    {"preserve_terms": '"not an array"'},
+    {"preserve_terms": "bad JSON"},
+    {"translate": "false"},
+])
+def test_compile_rejects_stale_invalid_or_unrequested_name_approval(change):
+    source = docx_bytes("Use FutureDesk®.")
+    form = FORM | {
+        "output_format": "pio", "translate": "true", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP",
+        "preserve_terms": '["FutureDesk®"]', "terminology_document_sha256": hashlib.sha256(source).hexdigest(),
+    } | change
+    with patch("interface_api.check_translation_ready"), patch("interface_api.subprocess.run") as run:
+        with TestClient(interface_api.app) as client:
+            response = client.post("/compile", data=form, files={"file": ("manual.docx", source)})
+    assert response.status_code == 400, response.text
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize("database,status", [("oracle", "ACTIVE"), ("sql_server", "DRAFT"), ("oracle", "INACTIVE")])

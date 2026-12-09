@@ -180,6 +180,8 @@ def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> d
             "source": manifest["source"], "counts": manifest["counts"],
         })
         provenance = json.loads(row["compilation_metadata_json"])
+        if "terminology" in provenance:
+            value["terminology"] = provenance["terminology"]
         value.update({
             "source_language": provenance.get("source_language"),
             "content_languages": provenance.get("content_languages", []),

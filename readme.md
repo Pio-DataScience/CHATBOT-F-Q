@@ -204,11 +204,28 @@ Compilation does not download models. A lightweight readiness endpoint is availa
 
 The glossary in `config/translation-glossary.json` translates recurring labels such as **Add Flag → إضافة علامة** and explicitly preserves identifiers such as SMS/CIF. Set `TRANSLATION_GLOSSARY_PATH` to use a different reviewed glossary. Unchanged English prose, residual wrong-language prose and empty/non-prose replacements fail validation **per segment**, before caching or publication. These script-based checks detect coverage failures, not semantic inaccuracies or omissions; human review remains necessary.
 
+#### Document-specific product names (no product-name registry required)
+
+For bilingual uploads, the **Document-specific names** section lets users approve names for the current document only:
+
+1. Upload the DOCX and click **Suggest names from this document**. Offline suggestions use trademark marks, naming context and repeated identifier-like spellings. They scan the document without a model server.
+2. Optionally enable **Use local AI to suggest additional names** before clicking Suggest. This sends sampled excerpts across the document to the configured Model API URL. Suggestions include source evidence; names invented by the model are discarded. If the model is unavailable, offline/manual review remains available.
+3. Review **Suggested names and evidence**, select actual names in **Names to keep unchanged**, and add any missing exact names in the multiline field. Nothing is selected or approved automatically. Do **not** approve generic words, UI actions such as Add Flag, or full sentences.
+4. Check the approval box, then compile. Changing the names requires renewed approval. Changing the uploaded file clears the suggestions, names and approval.
+
+Approved names must occur in the current document. The API binds the approval to the file's SHA-256 and the CLI also checks the converted text. Each exact occurrence (including names split by inline HTML formatting) is replaced with a unique placeholder before translation and restored afterward. Missing, changed, duplicated or invented placeholders stop publication. A word inside an approved full name is **not** exempted in unrelated prose; unknown English remains subject to the ordinary validation. Existing generic identifiers and label translations remain in the glossary, but product names are not added to a global hardcoded registry. Name detection is heuristic/model-assisted, not a guarantee that every name will be found; review and manual additions are important.
+
+API clients can `POST /translation/terms` with multipart `file`, optional `use_ai=true`, `lm_base` and `lm_model`. The response contains `document_sha256`, `candidates` (`text`, `reason`, `occurrences`, `context`) and `warnings`—never approvals. To compile with explicitly approved names, send `preserve_terms` as a JSON array string and `terminology_document_sha256` as the SHA-256 of that same DOCX, along with `translate=true`. Stale document hashes, names absent from the source and invalid/bulk approval input are rejected before compilation. Names are limited to 100 short strings, 120 characters/10 words each, with a total JSON-escaped size of at most 2500 characters. DOCX name analysis reads at most 32 MiB of document/footnote/endnote XML and does not decode images.
+
 For bilingual output, **Use local AI fallback for untranslated content** is enabled by default in the GUI and can be unchecked. It sends only failed segments to the configured **Model API URL / Model** (default: local LM Studio), requests a complete translation, and validates the result again. Start LM Studio's local server and load a translation-capable model before testing. No external translation provider is used unless you explicitly configure an external model endpoint. API/CLI fallback is opt-in: `translation_fallback=lmstudio` or `--translation-fallback lmstudio`, using the same model URL/name as question generation. Without fallback, a failed segment stops compilation instead of being mislabeled.
+
+Model requests include `/no_think` for compatible Qwen runtimes. Only final `content` is parsed; separate `reasoning_content` is never used as the translation. Plain JSON, a single JSON code fence and a finished leading `<think>...</think>` wrapper are supported. Output truncation, endpoint/HTTP failures, malformed JSON, protected-name corruption and residual wrong-language prose have distinct content-free diagnostics. Retries explain the failure category to the model; they never let the model approve additional names.
 
 Machine translations—especially financial terms and sentences split by inline formatting—require human review. Translation failures, empty translated prose or title/question length violations prevent publication of that compilation; text is not silently truncated. In bilingual mode, explicitly requested alternative-question generation also fails compilation if a processed section cannot generate valid source-language questions, rather than silently omitting them. Disable alternative-question generation if only headings/answers are required. Source-only generation retains its existing resilient behaviour. Optional translation does not change the v2 package format or add direct database uploads.
 
 PIO v1 ZIP contents remain unchanged. The compiler writes a sibling `<job-id>.metadata.json` containing source language, available languages and translation status, bound to the ZIP's SHA-256 and job ID. Publication sends it as authenticated `X-Compilation-Metadata`; spooling/retry retains the pair. Keep the sidecar next to the ZIP when using `publish_bundle`. Restart the results service as well as the compiler/GUI to apply the catalog migration. New jobs expose `source_language`, `content_languages`, `translation_requested` and `translation_status`; bilingual jobs retain the selected source ID in legacy `language`, and language filters match either available language. Existing/imported ZIPs without provenance expose available languages and an unknown source/status rather than guessing the translation direction. Existing catalog rows are backfilled from their stored intents without changing their ZIPs.
+
+When names are approved, catalog metadata additionally includes `terminology: {source_sha256, approved_terms, policy: "user_approved"}` for audit. Publication retries retain this audit alongside the bound ZIP. Deploy the updated results service as well as the compiler/API/GUI before using approved names; older service versions do not understand the optional terminology metadata extension. The portable ZIP/PIO manifest is still unchanged.
 
 ## Team Workflow
 
@@ -245,6 +262,8 @@ For local-model recovery of failed segments, also append:
 ```powershell
 --translation-fallback lmstudio --lm-base http://localhost:1234/v1 --lm-model qwen/qwen3-8b
 ```
+
+For explicitly approved document names, create a UTF-8 JSON array file (for example `["YourProduct Collections®"]`) and append `--preserve-terms-file path\to\approved-names.json`. These names are source-validated, not installed globally. Keep the generated `.metadata.json` alongside its ZIP when publishing so the approval audit survives retries.
 
 ## Verification
 

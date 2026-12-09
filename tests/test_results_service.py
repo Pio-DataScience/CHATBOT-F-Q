@@ -547,6 +547,32 @@ def test_pio_compilation_provenance_preserves_direction_and_language_filters(ser
     assert ("English original + Arabic translation" if source_language == 2 else "Arabic original + English translation") in client.get("/results").text
 
 
+def test_pio_retains_document_term_approval_audit_without_changing_downloads(service, tmp_path):
+    from src.results.metadata import METADATA_HEADER, read_bundle_metadata, write_bundle_metadata
+
+    client, _app, storage, _ = service
+
+    def bilingual(items):
+        items[0]["answers"]["1"] = "<p>إجابة عربية Example topic</p>"
+        items[0]["phrases"].append({"lang": 1, "text": "سؤال عن Example topic؟"})
+
+    job_id, package, _ = _pio_package(tmp_path, mutate_intents=bilingual, mutate_manifest=lambda m: m["counts"].update({"answers": 2, "phrases": 3}))
+    bundle = tmp_path / f"{job_id}.zip"
+    bundle.write_bytes(package)
+    terminology = {"source_sha256": "a" * 64, "approved_terms": ["Example topic"], "policy": "user_approved"}
+    write_bundle_metadata(bundle, 2, True, terminology=terminology)
+    metadata = read_bundle_metadata(bundle)
+    response = client.post("/api/v1/jobs/import", content=package, headers={
+        "Authorization": "Bearer publish-secret", "Content-Type": "application/zip", METADATA_HEADER: json.dumps(metadata),
+    })
+    assert response.status_code == 201, response.text
+    result = client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": "Bearer read-secret"}).json()
+    assert result["terminology"] == terminology
+    assert (storage / "bundles" / f"{job_id}.zip").read_bytes() == package
+    manifest = json.loads((storage / "jobs" / job_id / "manifest.json").read_text(encoding="utf-8"))
+    assert "terminology" not in manifest
+
+
 @pytest.mark.parametrize("change", [
     {"bundle_sha256": "0" * 64}, {"job_id": "different"},
     {"content_languages": [2]}, {"source_language": None},

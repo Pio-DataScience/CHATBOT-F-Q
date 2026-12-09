@@ -227,6 +227,41 @@ def test_cli_does_not_claim_complete_language_output_for_a_document_without_head
     assert not (tmp_path / "jobs" / f"{job_id}.zip").exists()
 
 
+def test_cli_names_are_source_bound_protected_and_audited_without_changing_pio_v1(tmp_path, pio_input):
+    from src.results.metadata import bundle_sha256, read_bundle_metadata
+    from src.terminology import PLACEHOLDER_RE
+    from tests_translation_helper import fake_translator
+
+    source, *_ = pio_input
+    terms_file = tmp_path / "names.json"
+    terms_file.write_text('["FutureDesk Pro"]', encoding="utf-8")
+    tr = fake_translator(2)
+    tr._preserve_terms = ["FutureDesk Pro"]
+    tr._translator.translate = lambda value: "افتح " + " ".join(PLACEHOLDER_RE.findall(value))
+    job_id = uuid.uuid4().hex
+    args = [
+        "--in", str(source), "--out", str(tmp_path / "work"), "--jobs-dir", str(tmp_path / "jobs"),
+        "--job-id", job_id, "--console", "2002", "--sub-console", "32", "--output-format", "pio", "--translate",
+        "--created-by", "Author", "--country-code", "400", "--inst-code", "1", "--bank-map-code", "CAP",
+        "--preserve-terms-file", str(terms_file),
+    ]
+    with patch("main.validate_selection", return_value={"console": {}}), patch("main.Translator", return_value=tr) as constructor, patch("main.convert_docx_to_html", return_value="<h1>FutureDesk Pro</h1><p>Open FutureDesk Pro</p>"):
+        assert main(args) == 0
+    constructor.assert_called_once_with(2, preserve_terms=["FutureDesk Pro"])
+    bundle = tmp_path / "jobs" / f"{job_id}.zip"
+    metadata = read_bundle_metadata(bundle)
+    assert metadata["terminology"] == {"source_sha256": bundle_sha256(source), "approved_terms": ["FutureDesk Pro"], "policy": "user_approved"}
+    with zipfile.ZipFile(bundle) as archive:
+        assert set(archive.namelist()) == {"manifest.json", "intents.jsonl"}
+        intent = json.loads(archive.read("intents.jsonl"))
+        assert "افتح FutureDesk Pro" in intent["answers"]["1"]
+    terms_file.write_text('["NotInTheDocument"]', encoding="utf-8")
+    args[args.index("--job-id") + 1] = uuid.uuid4().hex
+    with patch("main.validate_selection", return_value={"console": {}}), patch("main.Translator", return_value=tr), patch("main.convert_docx_to_html", return_value="<h1>FutureDesk Pro</h1>"):
+        assert main(args) == 2
+    assert "not found" in (tmp_path / "work/compilation_error.json").read_text()
+
+
 def test_new_schemas_and_supplied_sample(pio_input, tmp_path):
     jsonschema = pytest.importorskip("jsonschema")
     schema_dir = Path(__file__).resolve().parents[1] / "schemas"

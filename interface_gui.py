@@ -1,6 +1,8 @@
 """Streamlit GUI for FAQ document compilation and publication."""
 
 import os
+import hashlib
+import json
 
 import requests
 import streamlit as st
@@ -71,6 +73,26 @@ def compile_document(file, params):
         if exc.response is not None:
             st.error(f"Details: {exc.response.text}")
     return None
+
+
+def analyze_document_names(file, *, use_ai, lm_base, lm_model):
+    try:
+        response = requests.post(
+            f"{API_BASE_URL}/translation/terms",
+            files={"file": (file.name, file.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"use_ai": use_ai, "lm_base": lm_base, "lm_model": lm_model}, timeout=180,
+        )
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        st.error("Could not analyze document names. You can enter names manually or retry.")
+        if isinstance(exc, requests.RequestException) and exc.response is not None:
+            st.error(f"Details: {exc.response.text}")
+        return None
+
+
+def reset_name_review():
+    st.session_state["names_reviewed"] = False
 
 
 def main():
@@ -242,6 +264,48 @@ def main():
     uploaded_file = st.file_uploader("Choose a DOCX file", type=["docx"])
     if uploaded_file is not None:
         st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
+    fingerprint = hashlib.sha256(uploaded_file.getvalue()).hexdigest() if uploaded_file is not None else None
+    if st.session_state.get("terminology_document") != fingerprint:
+        for key in ("name_candidates", "approved_name_candidates", "manual_preserve_terms", "names_reviewed"):
+            st.session_state.pop(key, None)
+        st.session_state["terminology_document"] = fingerprint
+    approved_terms = []
+    names_reviewed = False
+    if translate:
+        st.subheader("Document-specific names")
+        st.caption("Optional: suggest names, review the evidence, and explicitly select names to preserve. Nothing is approved automatically. Do not select ordinary labels or sentences.")
+        use_ai_names = st.checkbox("Use local AI to suggest additional names", value=False)
+        st.caption("AI suggestions send sampled document excerpts to the Model API URL above. Offline suggestions require no model server.")
+        if st.button("Suggest names from this document", disabled=uploaded_file is None):
+            with st.spinner("Finding candidate names for review..."):
+                result = analyze_document_names(uploaded_file, use_ai=use_ai_names, lm_base=lm_base, lm_model=lm_model)
+            if result:
+                if result.get("document_sha256") != fingerprint:
+                    st.error("Name suggestions do not match this upload. Please retry.")
+                else:
+                    st.session_state["name_candidates"] = result.get("candidates", [])
+                    st.session_state["approved_name_candidates"] = []
+                    st.session_state["names_reviewed"] = False
+                    for warning in result.get("warnings", []):
+                        st.warning(warning)
+        candidates = st.session_state.get("name_candidates", [])
+        if candidates:
+            with st.expander("Suggested names and evidence"):
+                st.dataframe(candidates, hide_index=True)
+        selected_names = st.multiselect(
+            "Names to keep unchanged", [item["text"] for item in candidates],
+            key="approved_name_candidates", on_change=reset_name_review,
+        )
+        manual_names = st.text_area(
+            "Additional names to keep unchanged (one per line)", key="manual_preserve_terms",
+            on_change=reset_name_review, help="Exact names/identifiers present in this document, not keywords to exempt globally.",
+        )
+        approved_terms = list(dict.fromkeys([*selected_names, *[line.strip() for line in manual_names.splitlines() if line.strip()]]))
+        if approved_terms:
+            names_reviewed = st.checkbox(
+                "I reviewed these names and approve keeping them unchanged for this document only",
+                key="names_reviewed",
+            )
 
     ready = True
     if translate:
@@ -276,6 +340,9 @@ def main():
         if language == "-- Select Language --":
             st.error("Please select a document language")
             return
+        if approved_terms and not names_reviewed:
+            st.error("Review and approve the selected names before compiling, or clear the names list.")
+            return
         if qmin > qmax:
             st.error("Minimum questions cannot exceed maximum questions")
             return
@@ -298,6 +365,8 @@ def main():
             "output_format": output_format,
             "translate": translate,
             "translation_fallback": translation_fallback,
+            "preserve_terms": json.dumps(approved_terms, ensure_ascii=True),
+            "terminology_document_sha256": fingerprint if approved_terms else "",
             **package_fields,
             "gen_questions": gen_questions,
             "lm_base": lm_base,

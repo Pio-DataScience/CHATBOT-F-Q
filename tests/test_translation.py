@@ -168,14 +168,14 @@ def test_local_model_fallback_accepts_short_labels_and_retries_invalid_output():
         return Mock(json=lambda: {"choices": [{"finish_reason": finish, "message": {"content": text}}]})
 
     fallback = LocalModelFallback("http://localhost:1234/v1", "test-model")
-    with patch("src.translation.requests.post", side_effect=[
+    with patch("src.llm.structured.requests.post", side_effect=[
         response('{"translation":"Edit"}'), response('{"translation":"تعديل"}'),
     ]) as post:
         assert fallback.translate("Edit", 2, 1, translation_rules()) == "تعديل"
     assert post.call_count == 2
     assert post.call_args.args[0] == "http://localhost:1234/v1/chat/completions"
     assert post.call_args.kwargs["json"]["model"] == "test-model"
-    with patch("src.translation.requests.post", return_value=response('{"translation":"تعديل"}', "length")):
+    with patch("src.llm.structured.requests.post", return_value=response('{"translation":"تعديل"}', "length")):
         with pytest.raises(TranslationError, match="fallback failed"):
             fallback.translate("Edit", 2, 1, translation_rules())
 

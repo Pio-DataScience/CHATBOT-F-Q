@@ -223,7 +223,7 @@ def html_to_compact_text(answer_html: str, max_chars: int = 15000) -> str:
 
 def generate_questions_for_items(
     items, lm_client, qmin=3, qmax=8, max_words=12, limit=None,
-    source_lang=None, strict=False,
+    source_lang=None, strict=False, preserve_terms=(),
 ):
     """
     Generate alternative questions for FAQ items using LLM.
@@ -276,7 +276,7 @@ def generate_questions_for_items(
             logger.debug("Compacted text: %d characters", len(compact))
             
             messages = build_question_messages(
-                heading, compact, qmin, qmax, max_words, source_lang=source_lang
+                heading, compact, qmin, qmax, max_words, source_lang=source_lang, preserve_terms=preserve_terms
             )
             logger.debug("Built %d messages for LLM", len(messages))
 
@@ -288,8 +288,8 @@ def generate_questions_for_items(
             logger.debug("→ Parsing LLM response for alternatives")
             alternatives = parse_alternatives(content, qmin, qmax, max_words)
             if source_lang in (1, 2):
-                from src.translation import language_issue
-                if any(language_issue(text, source_lang) for text in alternatives):
+                from src.translation import language_issue_for_terms
+                if any(language_issue_for_terms(text, source_lang, preserve_terms) for text in alternatives):
                     raise ValueError("Generated alternatives do not match the selected source language")
             successful += 1
 

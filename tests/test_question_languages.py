@@ -28,3 +28,12 @@ def test_requested_bilingual_questions_succeed_with_explicit_source_language():
     client.chat.return_value = '{"alternatives":["كيف أرسل رسالة؟"]}'
     rows = generate_questions_for_items(ITEMS, client, qmin=1, source_lang=1, strict=True)
     assert rows[0]["alternatives"] == ["كيف أرسل رسالة؟"]
+
+
+def test_source_language_questions_allow_only_user_approved_names():
+    client = Mock()
+    client.chat.return_value = '{"alternatives":["كيف أستخدم NovaFlow Pro؟"]}'
+    rows = generate_questions_for_items(ITEMS, client, qmin=1, source_lang=1, strict=True, preserve_terms=["NovaFlow Pro"])
+    assert rows[0]["alternatives"] == ["كيف أستخدم NovaFlow Pro؟"]
+    with pytest.raises(ValueError):
+        generate_questions_for_items(ITEMS, client, qmin=1, source_lang=1, strict=True)

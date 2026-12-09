@@ -1,5 +1,5 @@
 {
-  "preserve": ["SMS", "CIF", "BPM", "Bank-BPM", "Bank-BI", "BANKBI", "PDF", "SQL", "HTML", "URL", "ID", "API", "IT", "DPD", "IFRS9", "IFR9", "Excel", "Word", "Microsoft", "Oracle", "Maker/Checker"],
+  "preserve": ["SMS", "CIF", "BPM", "PDF", "SQL", "HTML", "URL", "ID", "API", "IT", "DPD", "IFRS9", "IFR9"],
   "en-ar": {
     "Add Flag": "إضافة علامة",
     "Edit": "تعديل",

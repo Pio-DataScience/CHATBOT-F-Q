@@ -1,6 +1,7 @@
 """FastAPI backend for FAQ document compilation and result publication."""
 
 import json
+import hashlib
 import logging
 import os
 import shutil
@@ -15,6 +16,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from src.products import (
     ProductConfigError,
@@ -38,6 +40,7 @@ from src.results.publisher import (
 from src.results.pio import pio_options
 from src.translation import check_translation_ready, translation_status, TranslationError
 from src.results.metadata import metadata_path, write_bundle_metadata
+from src.terminology import document_text, suggest_terms, validate_terms, validate_terms_in_text
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -99,6 +102,40 @@ def _product_option_state(product: dict) -> dict:
     }
 
 
+async def _save_upload(file, destination):
+    size, digest = 0, hashlib.sha256()
+    with destination.open("wb") as target:
+        while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+            size += len(chunk)
+            if size > MAX_DOCX_BYTES:
+                raise HTTPException(status_code=413, detail=f"DOCX exceeds the {MAX_DOCX_BYTES // (1024 * 1024)} MiB limit")
+            digest.update(chunk)
+            target.write(chunk)
+    return size, digest.hexdigest()
+
+
+@app.post("/translation/terms")
+async def analyze_translation_terms(
+    file: UploadFile = File(...), use_ai: bool = Form(default=False),
+    lm_base: str = Form(default="http://localhost:1234/v1"), lm_model: str = Form(default=""),
+):
+    """Suggest names from this upload. Suggestions never authorize preservation."""
+    try:
+        name = Path((file.filename or "").replace("\\", "/")).name
+        if not name or Path(name).suffix.lower() != ".docx":
+            raise HTTPException(status_code=400, detail="Only DOCX files are supported")
+        with tempfile.TemporaryDirectory(prefix="faq-terms-") as temporary:
+            source = Path(temporary) / name
+            _, digest = await _save_upload(file, source)
+            text = await run_in_threadpool(document_text, source)
+            suggestions = await run_in_threadpool(suggest_terms, text, base_url=lm_base, model=lm_model, use_ai=use_ai)
+            return {"document_sha256": digest, **suggestions}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
 @app.get("/")
 async def root():
     return {
@@ -108,6 +145,7 @@ async def root():
             "console_options": "/options/console/{product}",
             "subconsole_options": "/options/subconsole/{product}/{console_id}",
             "compile_document": "/compile",
+            "translation_terms": "/translation/terms",
         },
     }
 
@@ -177,6 +215,8 @@ async def compile_document(
     output_format: str = Form(default="v2"),
     translate: bool = Form(default=False),
     translation_fallback: str = Form(default="none"),
+    preserve_terms: str = Form(default="[]"),
+    terminology_document_sha256: str | None = Form(default=None),
     package_database: str = Form(default="oracle"),
     package_name: str | None = Form(default=None),
     package_version: str | None = Form(default=None),
@@ -229,6 +269,14 @@ async def compile_document(
             raise HTTPException(status_code=400, detail="Translation is supported only for PIO packages")
         if translation_fallback not in {"none", "lmstudio"} or (translation_fallback != "none" and not translate):
             raise HTTPException(status_code=400, detail="translation_fallback must be none, or lmstudio with translate=true")
+        try:
+            if len(preserve_terms) > 10000:
+                raise ValueError("Approved names exceed the per-upload size limit")
+            approved_terms = validate_terms(json.loads(preserve_terms))
+            if approved_terms and (not translate or not terminology_document_sha256):
+                raise ValueError("Approved names require translation and the SHA-256 of the reviewed document")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) if not isinstance(exc, json.JSONDecodeError) else "preserve_terms must be a JSON array of approved names") from exc
         options = None
         if output_format == "pio":
             try:
@@ -253,16 +301,14 @@ async def compile_document(
         job_id = uuid.uuid4().hex
         temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
         source_path = temp_dir / safe_filename
-        size = 0
-        with source_path.open("wb") as target:
-            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
-                size += len(chunk)
-                if size > MAX_DOCX_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"DOCX exceeds the {MAX_DOCX_BYTES // (1024 * 1024)} MiB limit",
-                    )
-                target.write(chunk)
+        size, source_digest = await _save_upload(file, source_path)
+        if terminology_document_sha256 and terminology_document_sha256 != source_digest:
+            raise HTTPException(status_code=400, detail="The document changed after terminology review; review names for the current upload")
+        if approved_terms:
+            try:
+                validate_terms_in_text(approved_terms, document_text(source_path))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         logger.info("Received DOCX for job %s (%d bytes)", job_id, size)
 
         work_dir = PROJECT_ROOT / "output" / "work" / job_id
@@ -309,6 +355,10 @@ async def compile_document(
         if translate:
             command.append("--translate")
             command.extend(["--translation-fallback", translation_fallback])
+            if approved_terms:
+                terms_file = temp_dir / "approved-names.json"
+                terms_file.write_text(json.dumps(approved_terms, ensure_ascii=False), encoding="utf-8")
+                command.extend(["--preserve-terms-file", str(terms_file)])
         command.extend(["--output-format", output_format])
         if options is not None:
             for flag, value in (
@@ -341,7 +391,8 @@ async def compile_document(
         if not bundle_path.is_file():
             raise HTTPException(status_code=500, detail="Compilation did not produce a result bundle")
         if output_format == "pio":
-            write_bundle_metadata(bundle_path, lang, translate)
+            terminology = {"source_sha256": source_digest, "approved_terms": approved_terms, "policy": "user_approved"} if approved_terms else None
+            write_bundle_metadata(bundle_path, lang, translate, terminology=terminology)
 
         spool_dir = PROJECT_ROOT / "output" / "spool"
         publication_status = "pending"
