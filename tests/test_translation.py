@@ -11,24 +11,25 @@ from bs4 import BeautifulSoup
 from setup_argos import install_model
 from src.translation import (
     MAX_CHUNK_CHARS, Translator, TranslationError, _chunks,
-    add_translations, check_translation_ready, translation_status,
+    LocalModelFallback, add_translations, check_translation_ready, translation_status,
 )
 
 
 class Engine:
-    def __init__(self):
+    def __init__(self, target=1):
         self.calls = []
+        self.target = target
 
     def translate(self, value):
         self.calls.append(value)
-        return "ترجمة " + value
+        return "ترجمة" if self.target == 1 else "Translation"
 
 
 def translator(lang=2, engine=None):
     result = Translator.__new__(Translator)
     result.source_lang = lang
     result.target_lang = 3 - lang
-    result._translator = engine or Engine()
+    result._translator = engine or Engine(3 - lang)
     result._cache = {}
     return result
 
@@ -47,7 +48,8 @@ def test_html_translation_preserves_structure_images_links_and_protected_text():
     result = BeautifulSoup(tr.html(original), "html.parser")
     before = BeautifulSoup(original, "html.parser")
     assert [t.name for t in result.find_all()] == [t.name for t in before.find_all()]
-    assert result.img.attrs == before.img.attrs
+    assert result.img["src"] == before.img["src"]
+    assert result.img["alt"] == "ترجمة"
     assert result.a["href"] == before.a["href"]
     assert result.code.text == before.code.text
     assert result.pre.text == before.pre.text
@@ -55,16 +57,16 @@ def test_html_translation_preserves_structure_images_links_and_protected_text():
     assert result.select_one('[translate="no"]').text == "BANKBI"
     assert result.select_one(".notranslate").text == "BPM"
     assert result.div["dir"] == "rtl" and result.div["lang"] == "ar"
-    assert result.strong.text == "ترجمة Settings"
+    assert result.strong.text == "ترجمة"
     assert "comment" not in tr._translator.calls
     assert "123" not in tr._translator.calls
 
 
 def test_reverse_translation_sets_ltr_and_retains_whitespace_and_cache():
     tr = translator(1)
-    assert tr.text("  Hello\n") == "  ترجمة Hello\n"
-    assert tr.text("Hello") == "ترجمة Hello"
-    assert tr._translator.calls == ["Hello"]
+    assert tr.text("  مرحبا\n") == "  Translation\n"
+    assert tr.text("مرحبا") == "Translation"
+    assert tr._translator.calls == ["مرحبا"]
     assert tr.text("https://example.test/path") == "https://example.test/path"
     result = BeautifulSoup(tr.html('<div class="faq-a" dir="rtl">مرحبا</div>'), "html.parser")
     assert result.div["dir"] == "ltr" and result.div["lang"] == "en"
@@ -76,7 +78,8 @@ def test_long_text_chunks_are_bounded_and_lossless():
     assert "".join(chunks) == original
     assert all(0 < len(chunk) <= MAX_CHUNK_CHARS for chunk in chunks)
     tr = translator()
-    assert tr.text(original).count("sentence.") == original.count("sentence.")
+    assert tr.text(original).strip()
+    assert set(tr._translator.calls) == {chunk.strip() for chunk in chunks}
     assert all(len(value) <= MAX_CHUNK_CHARS for value in tr._translator.calls)
     with pytest.raises(TranslationError):
         tr.text("x" * (MAX_CHUNK_CHARS + 1))
@@ -96,20 +99,116 @@ def test_engine_failure_does_not_leak_source_in_error():
     assert "secret source" not in str(exc.value)
 
 
+@pytest.mark.parametrize("result", [
+    "How to view all requests and tasks centrally?",
+    "عرض all requests", "...", "123", "SMS",
+])
+def test_untranslated_partial_and_nonprose_results_are_rejected_before_cache(result):
+    tr = translator()
+    with patch.object(tr._translator, "translate", return_value=result):
+        with pytest.raises(TranslationError, match="validation failed"):
+            tr.text("How to view all requests and tasks centrally?")
+    assert tr._cache == {}
+
+
+def test_glossary_and_approved_identifiers_do_not_need_a_fallback():
+    tr = translator()
+    assert tr.text("Add Flag") == "إضافة علامة"
+    assert tr.text("General Features") == "الميزات العامة"
+    assert tr.text("SMS / CIF 123") == "SMS / CIF 123"
+    assert tr.text("مرحبا SMS") == "مرحبا SMS"
+    assert tr._translator.calls == []
+    # Capitalization is not an exemption for arbitrary labels.
+    with patch.object(tr._translator, "translate", return_value="UNTRANSLATED"):
+        with pytest.raises(TranslationError):
+            tr.text("UNTRANSLATED")
+
+
+def test_fallback_is_revalidated_and_only_valid_output_is_cached():
+    from unittest.mock import Mock
+
+    tr = translator()
+    tr._fallback = Mock()
+    tr._fallback.translate.return_value = "عرض جميع الطلبات والمهام مركزيا؟"
+    source = "How to view all requests and tasks centrally?"
+    with patch.object(tr._translator, "translate", return_value=source):
+        first = tr.text(source)
+        assert tr.text(source) == first
+    assert tr._fallback.translate.call_count == 1
+    assert tr._cache[source] == first
+    tr._cache.clear()
+    tr._fallback.translate.return_value = "عرض all requests"
+    with patch.object(tr._translator, "translate", return_value=source):
+        with pytest.raises(TranslationError, match="Fallback returned invalid"):
+            tr.text(source)
+    assert not tr._cache
+
+
+def test_reverse_translation_rejects_residual_arabic():
+    tr = translator(1)
+    with patch.object(tr._translator, "translate", return_value="View الطلبات"):
+        with pytest.raises(TranslationError):
+            tr.text("عرض الطلبات")
+
+
+def test_human_readable_attributes_translate_but_protected_attributes_do_not():
+    tr = translator()
+    original = '<div class="faq-a"><img src="cb-asset-sha:abc" alt="Screenshot" title="Diagram" aria-label="Preview"><span translate="no" title="Keep this">Keep this</span></div>'
+    result = BeautifulSoup(tr.html(original), "html.parser")
+    assert result.img["src"] == "cb-asset-sha:abc"
+    assert all(result.img[key] == "ترجمة" for key in ("alt", "title", "aria-label"))
+    assert result.span["title"] == "Keep this" and result.span.text == "Keep this"
+
+
+def test_local_model_fallback_accepts_short_labels_and_retries_invalid_output():
+    from unittest.mock import Mock
+    from src.translation import translation_rules
+
+    def response(text, finish="stop"):
+        return Mock(json=lambda: {"choices": [{"finish_reason": finish, "message": {"content": text}}]})
+
+    fallback = LocalModelFallback("http://localhost:1234/v1", "test-model")
+    with patch("src.translation.requests.post", side_effect=[
+        response('{"translation":"Edit"}'), response('{"translation":"تعديل"}'),
+    ]) as post:
+        assert fallback.translate("Edit", 2, 1, translation_rules()) == "تعديل"
+    assert post.call_count == 2
+    assert post.call_args.args[0] == "http://localhost:1234/v1/chat/completions"
+    assert post.call_args.kwargs["json"]["model"] == "test-model"
+    with patch("src.translation.requests.post", return_value=response('{"translation":"تعديل"}', "length")):
+        with pytest.raises(TranslationError, match="fallback failed"):
+            fallback.translate("Edit", 2, 1, translation_rules())
+
+
+def test_custom_glossary_is_validated(monkeypatch, tmp_path):
+    from src.translation import translation_rules
+
+    path = tmp_path / "glossary.json"
+    path.write_text('{"preserve": [], "en-ar": {"Example": "مثال"}, "ar-en": {}}', encoding="utf-8")
+    monkeypatch.setenv("TRANSLATION_GLOSSARY_PATH", str(path))
+    assert translator().text("Example") == "مثال"
+    monkeypatch.setenv("TRANSLATION_GLOSSARY_PATH", str(tmp_path / "missing.json"))
+    with pytest.raises(TranslationError, match="glossary"):
+        translation_rules()
+
+
 @pytest.mark.parametrize("lang", [1, 2])
 def test_bilingual_intents_retain_keys_originals_status_and_asset_references(lang):
-    intent = {"key": "a" * 32, "title": "Original heading", "title_en": None,
-              "status": "DRAFT", "phrases": [{"lang": lang, "text": "Question?"}],
-              "answers": {str(lang): '<div class="faq-a">Answer<img src="cb-asset-sha:' + "b" * 64 + '"></div>'}}
+    heading = "Original heading" if lang == 2 else "العنوان الأصلي"
+    phrase = "Question?" if lang == 2 else "سؤال؟"
+    answer = "Answer" if lang == 2 else "إجابة"
+    intent = {"key": "a" * 32, "title": heading, "title_en": None,
+              "status": "DRAFT", "phrases": [{"lang": lang, "text": phrase}],
+              "answers": {str(lang): '<div class="faq-a">' + answer + '<img src="cb-asset-sha:' + "b" * 64 + '"></div>'}}
     original_answer = intent["answers"][str(lang)]
     add_translations([intent], translator(lang))
     assert intent["key"] == "a" * 32 and intent["status"] == "DRAFT"
     assert intent["answers"][str(lang)] == original_answer
     assert set(intent["answers"]) == {"1", "2"}
-    assert intent["phrases"][0] == {"lang": lang, "text": "Question?"}
+    assert intent["phrases"][0] == {"lang": lang, "text": phrase}
     assert intent["phrases"][1]["lang"] == 3 - lang
     assert "cb-asset-sha:" + "b" * 64 in intent["answers"][str(3 - lang)]
-    assert intent["title_en"] == ("Original heading" if lang == 2 else "ترجمة Original heading")
+    assert intent["title_en"] == ("Original heading" if lang == 2 else "Translation")
 
 
 def test_translation_does_not_truncate_overlong_fields():

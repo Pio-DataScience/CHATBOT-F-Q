@@ -185,12 +185,46 @@ def test_translation_flag_and_readiness_fail_closed(tmp_path, monkeypatch):
             response = _compile(client, form)
             assert response.status_code == 200
             assert response.json()["translated"] is True
+            assert response.json()["source_language"] == 2
+            assert response.json()["content_languages"] == [1, 2]
+            assert response.json()["translation_status"] == "complete"
+            from src.results.metadata import read_bundle_metadata
+            spool = tmp_path / "output" / "spool" / f"{response.json()['job_id']}.zip"
+            assert read_bundle_metadata(spool)["source_language"] == 2
             check.assert_called_once_with(2)
             assert "--translate" in run.call_args.args[0]
+            assert run.call_args.args[0][run.call_args.args[0].index("--translation-fallback") + 1] == "none"
         with patch("interface_api.subprocess.run") as run:
             response = _compile(client, FORM | {"translate": "true"})
             assert response.status_code == 400
             run.assert_not_called()
+
+
+def test_compile_passes_explicit_local_model_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(interface_api, "RESULTS_PUBLISH_TOKEN", "")
+    form = FORM | {
+        "output_format": "pio", "translate": "true", "translation_fallback": "lmstudio",
+        "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP",
+        "lm_base": "http://localhost:1234/v1", "lm_model": "local-translation-model",
+    }
+    with patch("interface_api.check_translation_ready"), patch("interface_api.subprocess.run", side_effect=_successful_subprocess) as run:
+        with TestClient(interface_api.app) as client:
+            assert _compile(client, form).status_code == 200
+    command = run.call_args.args[0]
+    assert command[command.index("--translation-fallback") + 1] == "lmstudio"
+    assert command[command.index("--lm-model") + 1] == "local-translation-model"
+
+
+@pytest.mark.parametrize("change", [
+    {"translation_fallback": "cloud"}, {"translation_fallback": "lmstudio", "translate": "false"},
+])
+def test_compile_rejects_invalid_or_unrequested_fallback(change):
+    with patch("interface_api.subprocess.run") as run:
+        with TestClient(interface_api.app) as client:
+            response = _compile(client, FORM | change)
+    assert response.status_code == 400
+    run.assert_not_called()
 
 
 def test_translation_runtime_failure_returns_clear_error_and_never_publishes(tmp_path, monkeypatch):

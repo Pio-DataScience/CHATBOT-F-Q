@@ -37,6 +37,7 @@ from src.results.publisher import (
 )
 from src.results.pio import pio_options
 from src.translation import check_translation_ready, translation_status, TranslationError
+from src.results.metadata import metadata_path, write_bundle_metadata
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -175,6 +176,7 @@ async def compile_document(
     image_mode: str = Form(default="assets"),
     output_format: str = Form(default="v2"),
     translate: bool = Form(default=False),
+    translation_fallback: str = Form(default="none"),
     package_database: str = Form(default="oracle"),
     package_name: str | None = Form(default=None),
     package_version: str | None = Form(default=None),
@@ -225,6 +227,8 @@ async def compile_document(
             raise HTTPException(status_code=400, detail="output_format must be v2 or pio")
         if translate and output_format != "pio":
             raise HTTPException(status_code=400, detail="Translation is supported only for PIO packages")
+        if translation_fallback not in {"none", "lmstudio"} or (translation_fallback != "none" and not translate):
+            raise HTTPException(status_code=400, detail="translation_fallback must be none, or lmstudio with translate=true")
         options = None
         if output_format == "pio":
             try:
@@ -304,6 +308,7 @@ async def compile_document(
             command.append("--gen-questions")
         if translate:
             command.append("--translate")
+            command.extend(["--translation-fallback", translation_fallback])
         command.extend(["--output-format", output_format])
         if options is not None:
             for flag, value in (
@@ -335,6 +340,8 @@ async def compile_document(
         bundle_path = jobs_dir / f"{job_id}.zip"
         if not bundle_path.is_file():
             raise HTTPException(status_code=500, detail="Compilation did not produce a result bundle")
+        if output_format == "pio":
+            write_bundle_metadata(bundle_path, lang, translate)
 
         spool_dir = PROJECT_ROOT / "output" / "spool"
         publication_status = "pending"
@@ -383,6 +390,10 @@ async def compile_document(
             "image_mode": image_mode,
             "output_format": output_format,
             "translated": translate,
+            "source_language": lang,
+            "content_languages": [1, 2] if translate else [lang],
+            "translation_requested": translate,
+            "translation_status": "complete" if translate else "not_requested",
         }
         if publication_status == "published":
             response["portal_url"] = f"{RESULTS_PUBLIC_URL}/results/{job_id}"
@@ -409,6 +420,7 @@ async def compile_document(
                 shutil.rmtree(job_dir, ignore_errors=True)
             if bundle_path is not None:
                 bundle_path.unlink(missing_ok=True)
+                metadata_path(bundle_path).unlink(missing_ok=True)
 
 
 @app.get("/translation/status")

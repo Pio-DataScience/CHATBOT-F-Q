@@ -22,7 +22,7 @@ from src.results.pio import PIO_CATALOG_VERSION
 
 from .config import Settings
 from .database import Database, utc_now
-from .packages import PackageError, delete_job, import_package
+from .packages import PackageError, backfill_pio_language_metadata, delete_job, import_package
 from .security import (
     SESSION_COOKIE,
     Identity,
@@ -138,6 +138,18 @@ def _artifact_path(settings: Settings, job_id: str, relative: str) -> Path:
     return settings.jobs_dir.joinpath(job_id, *PurePosixPath(relative).parts)
 
 
+def _language_label(row: sqlite3.Row) -> str:
+    if row["schema_version"] != PIO_CATALOG_VERSION:
+        return row["language"] or "Unknown"
+    metadata = json.loads(row["compilation_metadata_json"])
+    names = {1: "Arabic", 2: "English"}
+    source = metadata.get("source_language")
+    languages = metadata.get("content_languages", [])
+    if source in names:
+        return names[source] + " original" + (" + " + names[3 - source] + " translation" if metadata.get("translation_requested") else "")
+    return ", ".join(names[lang] for lang in languages if lang in names) + " (source unknown)" if languages else "Unknown"
+
+
 def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> dict[str, Any]:
     is_v2 = row["schema_version"] == "2.0"
     value: dict[str, Any] = {
@@ -166,6 +178,13 @@ def _job_json(row: sqlite3.Row, artifacts: list[sqlite3.Row] | None = None) -> d
             "format": manifest["format"], "format_version": manifest["format_version"],
             "name": manifest["name"], "version": manifest["version"],
             "source": manifest["source"], "counts": manifest["counts"],
+        })
+        provenance = json.loads(row["compilation_metadata_json"])
+        value.update({
+            "source_language": provenance.get("source_language"),
+            "content_languages": provenance.get("content_languages", []),
+            "translation_requested": provenance.get("translation_requested"),
+            "translation_status": provenance.get("translation_status", "unknown"),
         })
     if artifacts is not None:
         value["artifacts"] = [
@@ -258,8 +277,12 @@ def _query_jobs(db: Database, parameters: Any, *, page: int, page_size: int) -> 
     ):
         value = (parameters.get(query_name) or "").strip()
         if value:
-            clauses.append(f"LOWER({column}) LIKE ?")
-            values.append(f"%{value.lower()}%")
+            if query_name == "language":
+                clauses.append("(LOWER(language) LIKE ? OR EXISTS (SELECT 1 FROM json_each(jobs.compilation_metadata_json, '$.content_languages') WHERE CAST(value AS TEXT) = ?))")
+                values.extend([f"%{value.lower()}%", value])
+            else:
+                clauses.append(f"LOWER({column}) LIKE ?")
+                values.append(f"%{value.lower()}%")
     date_from = (parameters.get("date_from") or "").strip()
     date_to = (parameters.get("date_to") or "").strip()
     if date_from:
@@ -396,6 +419,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings.initialize_directories()
     db = Database(settings.db_path)
     db.initialize()
+    backfill_pio_language_metadata(db, settings)
     limiter = LoginLimiter()
     dummy_password_hash = hash_password("not-a-real-user-password")
     app = FastAPI(title="Internal Results Service", version="2.0.0")
@@ -517,7 +541,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "<tr>"
             f"<td><a href='/results/{quote(row['job_id'], safe='')}'>{html.escape(row['job_id'])}</a></td>"
             f"<td>{html.escape(row['source_filename'])}</td><td>{html.escape(row['created_at'])}</td>"
-            f"<td>{html.escape(row['language'] or '')}</td><td>{html.escape(row['product'] or '')}</td>"
+            f"<td>{html.escape(_language_label(row))}</td><td>{html.escape(row['product'] or '')}</td>"
             f"<td>{html.escape(row['console'] or '')}</td>"
             f"<td>{row['answers_count'] if row['schema_version'] == '2.0' else row['sections_count']} "
             f"{'answers' if row['schema_version'] == '2.0' else 'intents' if row['schema_version'] == PIO_CATALOG_VERSION else 'sections'} / {row['questions_count']} questions / "
@@ -700,12 +724,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/jobs/import", status_code=201)
     async def api_import(request: Request):
         identity = _require_api(request, db, "publish")
+        from src.results.metadata import METADATA_HEADER
+        raw_metadata = request.headers.get(METADATA_HEADER)
+        compilation_metadata = None
+        if raw_metadata is not None:
+            try:
+                if len(raw_metadata) > 4096:
+                    raise ValueError("metadata too large")
+                compilation_metadata = json.loads(raw_metadata)
+                if not isinstance(compilation_metadata, dict):
+                    raise ValueError("metadata must be an object")
+            except ValueError as exc:
+                raise PackageError("invalid_compilation_metadata", "Invalid compilation metadata header") from exc
         stage_dir = Path(mkdtemp(prefix="import-", dir=settings.staging_dir))
         try:
             zip_path = await _receive_zip(request, stage_dir, settings.max_compressed_bytes)
             result = import_package(
                 zip_path, stage_dir, settings, db, actor_type="token", actor_id=identity.id,
                 remote_ip=_client_ip(request),
+                compilation_metadata=compilation_metadata,
             )
             return result
         finally:

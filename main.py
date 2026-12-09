@@ -13,7 +13,8 @@ from src.io.docx_to_html import convert_docx_to_html
 from src.products import ProductError, validate_selection
 from src.results.exporter import create_job_bundle, export_job
 from src.results.pio import export_pio_job, pio_options
-from src.translation import Translator, TranslationError
+from src.results.metadata import write_bundle_metadata
+from src.translation import LocalModelFallback, Translator, TranslationError
 from src.utils.files import ensure_dir, write_text
 
 
@@ -67,6 +68,7 @@ def build_parser():
     p.add_argument("--job-id", default=None, help="Job identifier (default: UUID hex)")
     p.add_argument("--output-format", choices=["v2", "pio"], default="v2")
     p.add_argument("--translate", action="store_true", help="Include English and Arabic using offline Argos v1 models (PIO only)")
+    p.add_argument("--translation-fallback", choices=["none", "lmstudio"], default="none", help="Opt in to the configured --lm-base/--lm-model for failed translation segments")
     p.add_argument("--package-database", choices=["oracle", "sql_server"], default="oracle")
     p.add_argument("--package-name", default=None)
     p.add_argument("--package-version", default=None)
@@ -86,6 +88,8 @@ def main(argv=None):
         parser.error("--qmin must be less than or equal to --qmax")
     if args.translate and args.output_format != "pio":
         parser.error("--translate is supported only with --output-format pio")
+    if args.translation_fallback != "none" and not args.translate:
+        parser.error("--translation-fallback requires --translate")
     options = None
     if args.output_format == "pio":
         try:
@@ -143,7 +147,10 @@ def main(argv=None):
     translator = None
     if args.translate:
         try:
-            translator = Translator(args.lang)
+            if args.translation_fallback == "lmstudio":
+                translator = Translator(args.lang, fallback=LocalModelFallback(args.lm_base, args.lm_model))
+            else:
+                translator = Translator(args.lang)
         except TranslationError as exc:
             return compilation_failure(exc)
 
@@ -152,6 +159,8 @@ def main(argv=None):
     logger.info("Converted DOCX to HTML (%d characters)", len(html))
 
     items = split_into_faq_items(html)
+    if args.output_format == "pio" and not items:
+        return compilation_failure("The document contains no supported headings; no intent package was generated.")
     for source_order, item in enumerate(items, 1):
         item["source_order"] = source_order
     logger.info("Split document into %d FAQ items", len(items))
@@ -185,14 +194,19 @@ def main(argv=None):
             args.qmax,
             args.lm_model or "(default)",
         )
-        generated_rows = generate_questions_for_items(
-            items,
-            LMClient(base_url=args.lm_base, model=args.lm_model),
-            qmin=args.qmin,
-            qmax=args.qmax,
-            max_words=args.q_max_words,
-            limit=args.limit,
-        )
+        try:
+            generated_rows = generate_questions_for_items(
+                items,
+                LMClient(base_url=args.lm_base, model=args.lm_model),
+                qmin=args.qmin,
+                qmax=args.qmax,
+                max_words=args.q_max_words,
+                limit=args.limit,
+                source_lang=args.lang,
+                strict=args.translate,
+            )
+        except ValueError as exc:
+            return compilation_failure(exc)
         for index, generated_row in enumerate(generated_rows):
             if index >= len(qrows):
                 break
@@ -238,6 +252,8 @@ def main(argv=None):
     else:
         export_job(job_dir, docx_path, items, qrows, metadata, job_id)
     bundle_path = create_job_bundle(job_dir)
+    if args.output_format == "pio":
+        write_bundle_metadata(Path(bundle_path), args.lang, args.translate)
 
     logger.info("FAQ processing pipeline completed successfully")
     logger.info("Job ID: %s", job_id)

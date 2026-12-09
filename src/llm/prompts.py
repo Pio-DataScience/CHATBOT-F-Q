@@ -1,6 +1,6 @@
 # src/llm/prompts.py
 def build_question_messages(heading: str, answer_html: str, qmin=3,
-                            qmax=8, max_words=12):
+                            qmax=8, max_words=12, source_lang=None):
     """
     Build messages for LLM to generate alternative FAQ questions.
     
@@ -13,6 +13,8 @@ def build_question_messages(heading: str, answer_html: str, qmin=3,
         "NO thinking, NO markdown, NO text before/after JSON. "
         "ALWAYS close arrays ] and objects } properly."
     )
+    if source_lang in (1, 2):
+        sys += f" Write every question in {'Arabic' if source_lang == 1 else 'English'}, regardless of the language of the heading."
     user = (
         f"Base question: \"{heading}\"\n\n"
         f"Context:\n{answer_html[:500]}...\n\n"

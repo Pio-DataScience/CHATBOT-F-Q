@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     complete_artifact_id INTEGER,
     schema_version TEXT NOT NULL DEFAULT '1.0',
     product TEXT,
-    answers_count INTEGER
+     answers_count INTEGER,
+     compilation_metadata_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at DESC, job_id);
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -80,7 +81,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_events(occurred_at DESC);
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utc_now() -> str:
@@ -103,6 +104,7 @@ class Database:
                 "schema_version": "ALTER TABLE jobs ADD COLUMN schema_version TEXT NOT NULL DEFAULT '1.0'",
                 "product": "ALTER TABLE jobs ADD COLUMN product TEXT",
                 "answers_count": "ALTER TABLE jobs ADD COLUMN answers_count INTEGER",
+                "compilation_metadata_json": "ALTER TABLE jobs ADD COLUMN compilation_metadata_json TEXT NOT NULL DEFAULT '{}'",
             }
             for column, statement in migrations.items():
                 if column not in columns:

@@ -1,0 +1,25 @@
+{
+  "preserve": ["SMS", "CIF", "BPM", "Bank-BPM", "Bank-BI", "BANKBI", "PDF", "SQL", "HTML", "URL", "ID", "API", "IT", "DPD", "IFRS9", "IFR9", "Excel", "Word", "Microsoft", "Oracle", "Maker/Checker"],
+  "en-ar": {
+    "Add Flag": "إضافة علامة",
+    "Edit": "تعديل",
+    "Save": "حفظ",
+    "Delete": "حذف",
+    "View": "عرض",
+    "General Features": "الميزات العامة",
+    "Report Viewer": "عارض التقارير",
+    "Remove Freeze Task": "إلغاء تجميد المهمة",
+    "Dunning Letter": "خطاب المطالبة بالسداد",
+    "SMS Definition": "تعريف الرسائل النصية",
+    "Define Parameters": "تعريف المعلمات",
+    "Job Basket": "سلة المهام",
+    "Studies JobBasket": "سلة مهام الدراسات"
+  },
+  "ar-en": {
+    "إضافة علامة": "Add Flag",
+    "تعديل": "Edit",
+    "حفظ": "Save",
+    "حذف": "Delete",
+    "عرض": "View"
+  }
+}

@@ -180,9 +180,9 @@ Select **PIO intent package** in the compilation form to export the additional `
 
 The receiving application's importer is responsible for assigning database IDs, attaching phrases/answers to intents and resolving asset hashes. This compiler does not write to the PIO Oracle/SQL Server tables or generate embeddings. Existing v1/v2 jobs remain readable.
 
-### Optional Offline English/Arabic Translation
+### English/Arabic Translation and Coverage Validation
 
-For PIO output, **Compile Document** retains the selected source language only. **Compile with translation** retains that language and adds the other language under the same intent key. English documents add Arabic; Arabic documents add English. Headings and generated questions are translated along with answer text. The bilingual topic uses Arabic `title` and English `title_en`, and answers use language keys `"1"` and `"2"`. The selected intent status is unchanged.
+For PIO output, select **Document/source language**, then **Requested output languages**: **Source language only** or **English + Arabic**. Click **Compile Document**. The preview explicitly identifies the requested original and translation; selecting the document language alone does not request translation. English documents add Arabic; Arabic documents add English. Headings and generated questions are translated along with answer text and human-readable HTML attributes (`alt`, `title`, `aria-label`). The bilingual topic uses Arabic `title` and English `title_en`, and answers use language keys `"1"` and `"2"`. The selected intent status is unchanged.
 
 Install the optional runtime and the exact v1.0 model packages once on the compiler machine:
 
@@ -200,9 +200,15 @@ For offline deployment, copy both `.argosmodel` files named in `config/argos-mod
 
 Setup checks the pinned SHA-256, direction and model version, and does not overwrite an unrelated existing model directory. Model version **1.0** is independent of the pinned Argos Python library version. By default, installed models live in `models/argos/` (Git-ignored); use `ARGOS_PACKAGES_DIR` to select another folder accessible to the compiler service. Models must be deployed separately on each machine. Review the model README/license and translation quality for your deployment.
 
-Compilation does not download models or call online translation services. A lightweight readiness endpoint is available at `GET /translation/status`; missing models disable the translation button without disabling normal compilation. The compiler loads/tests the native model before DOCX conversion and question generation. HTML text nodes are translated in bounded chunks, while tags, links, image references, code/preformatted blocks and explicitly non-translatable content are preserved. No auxiliary sentence-splitting model is downloaded. Text inside screenshots is **not** translated, and the original binary assets are reused rather than duplicated.
+Compilation does not download models. A lightweight readiness endpoint is available at `GET /translation/status`; missing models disable bilingual compilation without disabling source-only output. The compiler loads/tests the native model before DOCX conversion and question generation. HTML text nodes are translated in bounded chunks, while tags, links, image references, code/preformatted blocks and explicitly non-translatable content are preserved. No auxiliary sentence-splitting model is downloaded. Text inside screenshots is **not** translated, and the original binary assets are reused rather than duplicated.
 
-Machine translations—especially financial terms and sentences split by inline formatting—require human review. Translation failures, empty translated prose or title/question length violations prevent publication of that compilation; text is not silently truncated and incomplete bilingual output is not published. Use normal compilation if translation is not desired. Optional translation does not change existing v2 behaviour or add direct database uploads.
+The glossary in `config/translation-glossary.json` translates recurring labels such as **Add Flag → إضافة علامة** and explicitly preserves identifiers such as SMS/CIF. Set `TRANSLATION_GLOSSARY_PATH` to use a different reviewed glossary. Unchanged English prose, residual wrong-language prose and empty/non-prose replacements fail validation **per segment**, before caching or publication. These script-based checks detect coverage failures, not semantic inaccuracies or omissions; human review remains necessary.
+
+For bilingual output, **Use local AI fallback for untranslated content** is enabled by default in the GUI and can be unchecked. It sends only failed segments to the configured **Model API URL / Model** (default: local LM Studio), requests a complete translation, and validates the result again. Start LM Studio's local server and load a translation-capable model before testing. No external translation provider is used unless you explicitly configure an external model endpoint. API/CLI fallback is opt-in: `translation_fallback=lmstudio` or `--translation-fallback lmstudio`, using the same model URL/name as question generation. Without fallback, a failed segment stops compilation instead of being mislabeled.
+
+Machine translations—especially financial terms and sentences split by inline formatting—require human review. Translation failures, empty translated prose or title/question length violations prevent publication of that compilation; text is not silently truncated. In bilingual mode, explicitly requested alternative-question generation also fails compilation if a processed section cannot generate valid source-language questions, rather than silently omitting them. Disable alternative-question generation if only headings/answers are required. Source-only generation retains its existing resilient behaviour. Optional translation does not change the v2 package format or add direct database uploads.
+
+PIO v1 ZIP contents remain unchanged. The compiler writes a sibling `<job-id>.metadata.json` containing source language, available languages and translation status, bound to the ZIP's SHA-256 and job ID. Publication sends it as authenticated `X-Compilation-Metadata`; spooling/retry retains the pair. Keep the sidecar next to the ZIP when using `publish_bundle`. Restart the results service as well as the compiler/GUI to apply the catalog migration. New jobs expose `source_language`, `content_languages`, `translation_requested` and `translation_status`; bilingual jobs retain the selected source ID in legacy `language`, and language filters match either available language. Existing/imported ZIPs without provenance expose available languages and an unknown source/status rather than guessing the translation direction. Existing catalog rows are backfilled from their stored intents without changing their ZIPs.
 
 ## Team Workflow
 
@@ -233,6 +239,12 @@ For a PIO package (tenant values below are examples; replace them with your actu
 Use `--package-name` and `--package-version` to override the filename/date defaults, or `--package-database sql_server` for an empty schema. PIO always outputs binary assets, even if an API/CLI caller also sends `image_mode=base64`.
 
 Append `--translate` to the PIO command to include the other language using the installed Argos models. API callers send `translate=true` with `output_format=pio`; requests without it remain source-only. Translation is rejected for v2 output. The API returns HTTP 503 for unavailable models and a clear HTTP 422 error for reported translation/output validation failures, without publishing partial results.
+
+For local-model recovery of failed segments, also append:
+
+```powershell
+--translation-fallback lmstudio --lm-base http://localhost:1234/v1 --lm-model qwen/qwen3-8b
+```
 
 ## Verification
 

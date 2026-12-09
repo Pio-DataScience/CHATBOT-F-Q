@@ -73,6 +73,7 @@ class ValidatedPackage:
     schema_version: str
     product: str | None
     answers_count: int | None
+    content_languages: tuple[int, ...] = ()
 
 
 def _safe_relative_path(value: Any, label: str) -> PurePosixPath:
@@ -607,6 +608,7 @@ def _validate_manifest_pio(manifest: dict, extracted_dir: Path) -> ValidatedPack
         single(i["console_code"] for i in intents),
         single(i["sub_console_code"] for i in intents),
         PIO_CATALOG_VERSION, None, manifest["counts"]["answers"],
+        tuple(sorted({int(lang) for i in intents for lang in i["answers"]} | {p["lang"] for i in intents for p in i["phrases"]})),
     )
 
 
@@ -736,8 +738,34 @@ def import_package(
     actor_type: str,
     actor_id: str,
     remote_ip: str | None,
+    compilation_metadata: dict | None = None,
 ) -> dict[str, Any]:
     package = validate_and_extract(zip_path, stage_dir, settings)
+    provenance = {}
+    if package.schema_version == PIO_CATALOG_VERSION:
+        provenance = {
+            "source_language": None, "content_languages": list(package.content_languages),
+            "translation_requested": None, "translation_status": "unknown",
+        }
+    if compilation_metadata is not None:
+        from src.results.metadata import bundle_sha256, validate_metadata
+        try:
+            provenance = validate_metadata(compilation_metadata, package.job_id, bundle_sha256(zip_path))
+            if package.schema_version != PIO_CATALOG_VERSION:
+                raise ValueError("Compilation metadata is supported only for PIO packages")
+            expected = set(provenance["content_languages"])
+            with (package.extracted_dir / "intents.jsonl").open(encoding="utf-8") as source:
+                for line in source:
+                    if not line.strip():
+                        continue
+                    intent = json.loads(line)
+                    if {int(lang) for lang in intent["answers"]} != expected or {p["lang"] for p in intent["phrases"]} != expected:
+                        raise ValueError("Every intent must contain all requested answer and phrase languages")
+            if list(package.content_languages) != provenance["content_languages"]:
+                raise ValueError("Compilation metadata languages do not match the package")
+            package.language = str(provenance["source_language"])
+        except ValueError as exc:
+            raise PackageError("invalid_compilation_metadata", str(exc)) from exc
     final_job = settings.jobs_dir / package.job_id
     final_bundle = settings.bundles_dir / f"{package.job_id}.zip"
     moved_job = False
@@ -765,14 +793,15 @@ def import_package(
                 """INSERT INTO jobs
                    (job_id, created_at, imported_at, source_filename, source_sha256, source_size_bytes,
                      sections_count, questions_count, assets_count, language, console, subconsole, manifest_json,
-                     schema_version, product, answers_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                      schema_version, product, answers_count, compilation_metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     package.job_id, package.manifest["created_at"], utc_now(), source["filename"],
                     source["sha256"].lower(), source["size_bytes"], counts.get("intents", counts.get("sections", 0)), counts["phrases"] if is_pio else counts["questions"],
                     counts["assets"], package.language, package.console, package.subconsole,
                     json.dumps(package.manifest, ensure_ascii=False, separators=(",", ":")),
                     package.schema_version, package.product, package.answers_count,
+                    json.dumps(provenance, separators=(",", ":")),
                 ),
             )
             complete_id = None
@@ -793,6 +822,41 @@ def import_package(
             shutil.rmtree(final_job, ignore_errors=True)
         raise
     return {"job_id": package.job_id, "status": "available", "artifacts": len(package.artifacts)}
+
+
+def backfill_pio_language_metadata(db: Database, settings: Settings) -> None:
+    """Recover available languages for old catalogs, never guess source direction."""
+    with db.connect() as connection:
+        rows = connection.execute(
+            "SELECT job_id FROM jobs WHERE schema_version = ? AND compilation_metadata_json = '{}'",
+            (PIO_CATALOG_VERSION,),
+        ).fetchall()
+        for row in rows:
+            job_id = row["job_id"]
+            if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                continue
+            languages = set()
+            try:
+                with (settings.jobs_dir / job_id / "intents.jsonl").open(encoding="utf-8") as source:
+                    for line in source:
+                        if not line.strip():
+                            continue
+                        intent = json.loads(line)
+                        languages.update(int(lang) for lang in intent["answers"])
+                        languages.update(p["lang"] for p in intent["phrases"])
+                if not languages <= {1, 2}:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            metadata = {
+                "source_language": None, "content_languages": sorted(languages),
+                "translation_requested": None, "translation_status": "unknown",
+            }
+            connection.execute(
+                "UPDATE jobs SET compilation_metadata_json = ? WHERE job_id = ? AND compilation_metadata_json = '{}'",
+                (json.dumps(metadata, separators=(",", ":")), job_id),
+            )
+        connection.commit()
 
 
 def delete_job(db: Database, settings: Settings, job_id: str, identity_id: str, remote_ip: str | None) -> bool:

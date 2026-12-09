@@ -222,7 +222,8 @@ def html_to_compact_text(answer_html: str, max_chars: int = 15000) -> str:
 
 
 def generate_questions_for_items(
-    items, lm_client, qmin=3, qmax=8, max_words=12, limit=None
+    items, lm_client, qmin=3, qmax=8, max_words=12, limit=None,
+    source_lang=None, strict=False,
 ):
     """
     Generate alternative questions for FAQ items using LLM.
@@ -275,7 +276,7 @@ def generate_questions_for_items(
             logger.debug("Compacted text: %d characters", len(compact))
             
             messages = build_question_messages(
-                heading, compact, qmin, qmax, max_words
+                heading, compact, qmin, qmax, max_words, source_lang=source_lang
             )
             logger.debug("Built %d messages for LLM", len(messages))
 
@@ -286,6 +287,10 @@ def generate_questions_for_items(
 
             logger.debug("→ Parsing LLM response for alternatives")
             alternatives = parse_alternatives(content, qmin, qmax, max_words)
+            if source_lang in (1, 2):
+                from src.translation import language_issue
+                if any(language_issue(text, source_lang) for text in alternatives):
+                    raise ValueError("Generated alternatives do not match the selected source language")
             successful += 1
 
             logger.info("✓ Successfully generated %d alternatives for %s",
@@ -326,6 +331,11 @@ def generate_questions_for_items(
                 "error": f"{type(e).__name__}: {str(e)}"
             })
 
+        if strict and not alternatives:
+            raise ValueError(
+                f"Requested question generation failed for section {item_num}. "
+                "Check the question model/settings or disable alternative questions; no bilingual package was published."
+            )
         result = {
             "slug": item["slug"],
             "heading": heading,

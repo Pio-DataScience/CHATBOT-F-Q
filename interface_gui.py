@@ -165,7 +165,7 @@ def main():
                     sub_console_id = 0
 
         language = st.selectbox(
-            "Document Language", ["-- Select Language --", "English", "Arabic"]
+            "Document/source language", ["-- Select Language --", "English", "Arabic"]
         )
         if language == "Arabic":
             lang, answers_to = 1, "AR"
@@ -181,8 +181,16 @@ def main():
         )
         output_format = "pio" if format_label == "PIO intent package" else "v2"
         package_fields = {}
+        translate = False
+        translation_fallback = "none"
         if output_format == "pio":
             st.caption("One intent per heading, with questions and an answer for the selected language.")
+            outputs = st.selectbox("Requested output languages", ["Source language only", "English + Arabic"])
+            translate = outputs == "English + Arabic"
+            if translate:
+                use_fallback = st.checkbox("Use local AI fallback for untranslated content", value=True)
+                translation_fallback = "lmstudio" if use_fallback else "none"
+                st.caption("Fallback uses the Model API URL and Model below. Only failed text segments are sent there. No cloud service is used unless you configure one.")
             package_database = st.selectbox("Package database", ["oracle", "sql_server"])
             st.caption(
                 "Export metadata only; console lookups still use Oracle. "
@@ -235,14 +243,8 @@ def main():
     if uploaded_file is not None:
         st.info(f"File selected: {uploaded_file.name} ({uploaded_file.size / 1024:.2f} KiB)")
 
-    compile_clicked = st.button(
-        "Compile Document",
-        type="primary",
-        use_container_width=True,
-        disabled=not product_enabled or console_id is None,
-    )
-    translate_clicked = False
-    if output_format == "pio":
+    ready = True
+    if translate:
         ready = False
         if lang is None:
             st.caption("Select the document language to check translation availability.")
@@ -254,18 +256,20 @@ def main():
                 state = response.json().get("directions", {}).get(direction, {})
                 ready = bool(state.get("ready"))
                 if not ready:
-                    st.warning(state.get("error") or "Translation models are not ready. Normal compilation is still available.")
+                    st.warning(state.get("error") or "Translation models are not ready. Select source-only output to compile without translation.")
             except (requests.exceptions.RequestException, ValueError):
-                st.warning("Translation readiness is unavailable. Normal compilation is still available.")
+                st.warning("Translation readiness is unavailable. Select source-only output to compile without translation.")
         st.caption(
             "Translation retains the original and adds the other language to each intent. "
             "Review banking terminology; text inside screenshots is not translated."
         )
-        translate_clicked = st.button(
-            "Compile with translation", use_container_width=True,
-            disabled=not product_enabled or console_id is None or not ready,
-        )
-    if compile_clicked or translate_clicked:
+    if lang is not None:
+        st.info(f"Output: {language} original" + (f" + {'Arabic' if lang == 2 else 'English'} translation" if translate else " only (no translation requested)"))
+    compile_clicked = st.button(
+        "Compile Document", type="primary", use_container_width=True,
+        disabled=not product_enabled or console_id is None or not ready,
+    )
+    if compile_clicked:
         if uploaded_file is None:
             st.error("Please upload a DOCX file first")
             return
@@ -292,7 +296,8 @@ def main():
             "answers_to": answers_to,
             "image_mode": image_mode,
             "output_format": output_format,
-            "translate": translate_clicked,
+            "translate": translate,
+            "translation_fallback": translation_fallback,
             **package_fields,
             "gen_questions": gen_questions,
             "lm_base": lm_base,
@@ -308,6 +313,8 @@ def main():
             job_id = result.get("job_id", "Unknown")
             publication_status = result.get("publication_status", "pending")
             st.success("Document compiled successfully")
+            if translate:
+                st.caption("Both language variants passed translation coverage checks. Review terminology and accuracy before production use.")
             st.subheader(f"Job ID: {job_id}")
             if publication_status == "published" and result.get("portal_url"):
                 st.success("Publication status: Published")

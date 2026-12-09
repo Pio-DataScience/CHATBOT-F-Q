@@ -250,7 +250,8 @@ def test_migrates_existing_v1_catalog_in_place(tmp_path: Path):
         assert row["schema_version"] == "1.0"
         assert row["product"] is None
         assert row["answers_count"] is None
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert row["compilation_metadata_json"] == "{}"
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         indexes = {item[1] for item in connection.execute("PRAGMA index_list(jobs)")}
         assert "jobs_product_dimensions_idx" in indexes
 
@@ -506,6 +507,96 @@ def test_pio_import_accepts_language_variants_under_one_intent(service, tmp_path
     assert response.status_code == 201, response.text
     result = client.get(f"/api/pio/jobs/{job_id}/intents", headers={"Authorization": "Bearer read-secret"})
     assert set(result.json()["intents"][0]["answers"]) == {"1", "2"}
+    metadata = client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": "Bearer read-secret"}).json()
+    assert metadata["source_language"] is None
+    assert metadata["content_languages"] == [1, 2]
+    assert metadata["translation_status"] == "unknown"
+
+
+@pytest.mark.parametrize("source_language", [1, 2])
+def test_pio_compilation_provenance_preserves_direction_and_language_filters(service, tmp_path, source_language):
+    from src.results.metadata import METADATA_HEADER, read_bundle_metadata, write_bundle_metadata
+
+    client, _app, storage, _ = service
+
+    def bilingual(items):
+        items[0]["answers"]["1"] = "<p>إجابة عربية</p>"
+        items[0]["phrases"].append({"lang": 1, "text": "سؤال عربي؟"})
+
+    job_id, package, _ = _pio_package(tmp_path, mutate_intents=bilingual, mutate_manifest=lambda m: m["counts"].update({"answers": 2, "phrases": 3}))
+    bundle = tmp_path / f"{job_id}.zip"
+    bundle.write_bytes(package)
+    write_bundle_metadata(bundle, source_language, True)
+    provenance = read_bundle_metadata(bundle)
+    response = client.post("/api/v1/jobs/import", content=package, headers={
+        "Authorization": "Bearer publish-secret", "Content-Type": "application/zip",
+        METADATA_HEADER: json.dumps(provenance),
+    })
+    assert response.status_code == 201, response.text
+    metadata = client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": "Bearer read-secret"}).json()
+    assert metadata["source_language"] == source_language
+    assert metadata["language"] == str(source_language)
+    assert metadata["content_languages"] == [1, 2]
+    assert metadata["translation_requested"] is True
+    assert metadata["translation_status"] == "complete"
+    assert (storage / "bundles" / f"{job_id}.zip").read_bytes() == package
+    for language in (1, 2):
+        result = client.get(f"/api/v1/jobs?language={language}", headers={"Authorization": "Bearer read-secret"})
+        assert result.json()["total"] == 1
+    _login(client, "reader", "reader password long")
+    assert ("English original + Arabic translation" if source_language == 2 else "Arabic original + English translation") in client.get("/results").text
+
+
+@pytest.mark.parametrize("change", [
+    {"bundle_sha256": "0" * 64}, {"job_id": "different"},
+    {"content_languages": [2]}, {"source_language": None},
+    {"translation_status": "partial"}, {"translation_requested": 1},
+])
+def test_pio_rejects_forged_compilation_metadata_before_storage(service, tmp_path, change):
+    client, app, storage, _ = service
+    job_id, package, _ = _pio_package(tmp_path)
+    provenance = {
+        "job_id": job_id, "bundle_sha256": _digest(package), "source_language": 2,
+        "content_languages": [1, 2], "translation_requested": True, "translation_status": "complete",
+    } | change
+    response = client.post("/api/v1/jobs/import", content=package, headers={
+        "Authorization": "Bearer publish-secret", "X-Compilation-Metadata": json.dumps(provenance),
+    })
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "invalid_compilation_metadata"
+    assert not (storage / "jobs" / job_id).exists()
+    with app.state.db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_pio_rejects_incomplete_bilingual_package_despite_valid_metadata_hash(service, tmp_path):
+    client, _, storage, _ = service
+    job_id, package, _ = _pio_package(tmp_path)
+    provenance = {
+        "job_id": job_id, "bundle_sha256": _digest(package), "source_language": 2,
+        "content_languages": [1, 2], "translation_requested": True, "translation_status": "complete",
+    }
+    response = client.post("/api/v1/jobs/import", content=package, headers={
+        "Authorization": "Bearer publish-secret", "X-Compilation-Metadata": json.dumps(provenance),
+    })
+    assert response.status_code == 400
+    assert "Every intent" in response.json()["error"]["message"]
+    assert not any((storage / "jobs").iterdir())
+
+
+def test_existing_pio_catalog_recovers_content_languages_without_inventing_source(service, tmp_path):
+    from results_service.packages import backfill_pio_language_metadata
+
+    client, app, _storage, _ = service
+    job_id, package, _ = _pio_package(tmp_path)
+    assert _import(client, package).status_code == 201
+    with app.state.db.connect() as connection:
+        connection.execute("UPDATE jobs SET compilation_metadata_json = '{}' WHERE job_id = ?", (job_id,))
+        connection.commit()
+    backfill_pio_language_metadata(app.state.db, app.state.settings)
+    metadata = client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": "Bearer read-secret"}).json()
+    assert metadata["content_languages"] == [2]
+    assert metadata["source_language"] is None
 
 
 def test_accepts_streamed_multipart_upload(service):

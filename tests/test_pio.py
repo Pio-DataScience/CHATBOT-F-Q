@@ -212,6 +212,21 @@ def test_cli_translation_exports_both_languages(tmp_path, pio_input):
         assert manifest["counts"] == {"intents": 2, "phrases": 4, "answers": 4, "assets": 1}
 
 
+def test_cli_does_not_claim_complete_language_output_for_a_document_without_headings(tmp_path, pio_input):
+    source, _, _, _, _, _ = pio_input
+    job_id = uuid.uuid4().hex
+    with patch("main.validate_selection", return_value={"console": {}}), patch("main.convert_docx_to_html", return_value="<p>No headings</p>"):
+        result = main([
+            "--in", str(source), "--out", str(tmp_path / "work"),
+            "--jobs-dir", str(tmp_path / "jobs"), "--job-id", job_id,
+            "--console", "2002", "--sub-console", "32", "--output-format", "pio",
+            "--created-by", "Author", "--country-code", "400", "--inst-code", "1", "--bank-map-code", "CAP",
+        ])
+    assert result == 2
+    assert "no supported headings" in (tmp_path / "work/compilation_error.json").read_text()
+    assert not (tmp_path / "jobs" / f"{job_id}.zip").exists()
+
+
 def test_new_schemas_and_supplied_sample(pio_input, tmp_path):
     jsonschema = pytest.importorskip("jsonschema")
     schema_dir = Path(__file__).resolve().parents[1] / "schemas"
