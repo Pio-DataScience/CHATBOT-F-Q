@@ -8,6 +8,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
+from src.document_terms import build_document_terms
 from src.faq.alignment import automatic_matches, build_units, validate_alignment
 from src.faq.documents import extract_document
 from src.faq.questions import generate_questions_for_items
@@ -33,6 +34,7 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
     documents = [extract_document(path, lang) for lang, path in sorted(paths.items()) if path]
     approved_terms = validate_terms(list(preserve_terms))
     validate_terms_in_text(approved_terms, "\n".join(html_text(s["fragment_html"]) for d in documents for s in d["sections"]))
+    document_terms = build_document_terms(documents)
     matches = validate_alignment(alignment, documents) if alignment is not None else automatic_matches(documents)
     units = build_units(documents, matches)
     report = {
@@ -40,7 +42,7 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
         "mode": "hybrid", "documents": [{k: d[k] for k in ("lang", "filename", "sha256", "extraction")} | {
             "sections": [{k: s[k] for k in ("id", "number", "heading", "level", "parent_id", "paragraph")} for s in d["sections"]]
         } for d in documents],
-        "terminology": {"approved_terms": approved_terms, "policy": "user_approved"},
+        "terminology": {"approved_terms": approved_terms, "policy": "user_approved", "source_grounded": document_terms},
         "sections": [],
     }
     present_languages = {d["lang"] for d in documents}
@@ -60,11 +62,11 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
         report["sections"].append({
             "intent_key": uuid.uuid4().hex, "status": "pending", "alignment": unit["alignment"],
             "sources": {lang: {k: s[k] for k in ("id", "number", "heading", "level")} for lang, s in unit["sources"].items()},
-            "answers": answers, "warnings": warnings, "errors": [],
+            "answers": answers, "warnings": warnings, "errors": [], "diagnostics": [],
         })
     diagnostic = work_dir / "processing_report.json"
     write_json(diagnostic, report)
-    question_rows = {}
+    question_rows, question_diagnostics = {}, {}
     if gen_questions:
         client = LMClient(base_url=lm_base, model=lm_model)
         for doc in documents:
@@ -72,6 +74,7 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
             rows = generate_questions_for_items(nonempty, client, qmin=qmin, qmax=qmax, max_words=q_max_words,
                                                source_lang=doc["lang"], strict=False, preserve_terms=approved_terms, native_source=True)
             question_rows.update({s["id"]: row["alternatives"] for s, row in zip(nonempty, rows)})
+            question_diagnostics.update({s["id"]: row.get("diagnostics", {}) for s, row in zip(nonempty, rows)})
     write_json(work_dir / "hybrid_questions.json", question_rows)
     translators, translator_errors = {}, {}
 
@@ -85,6 +88,8 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                 else:
                     fallback = LocalModelFallback(lm_base, lm_model) if translation_fallback == "lmstudio" else None
                     translators[lang] = Translator(lang, fallback=fallback, preserve_terms=approved_terms, allow_model_unavailable=fallback is not None)
+                if hasattr(translators[lang], "set_document_terms"):
+                    translators[lang].set_document_terms([term["text"] for term in document_terms["terms"]])
             except TranslationError as exc:
                 translator_errors[lang] = str(exc)
                 raise
@@ -95,8 +100,14 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
         native_answers, phrases = {}, []
         for lang, source in unit["sources"].items():
             alternatives = question_rows.get(source["id"], [])
+            if source["id"] in question_diagnostics:
+                detail = question_diagnostics[source["id"]]
+                row["diagnostics"].append({"stage": "questions", "language": int(lang), "source_section_id": source["id"], **detail})
+                if detail.get("status") == "complete" and len(detail.get("attempts", [])) > 1:
+                    row["warnings"].append(f"Language {lang}: question generation recovered after a targeted retry")
             if gen_questions and not source["empty"] and len(alternatives) < qmin:
-                row["errors"].append(f"Language {lang}: requested question generation failed; retry required")
+                code = question_diagnostics.get(source["id"], {}).get("code", "insufficient_questions")
+                row["errors"].append(f"Language {lang}: requested question generation failed ({code}); retry required")
             texts = list(dict.fromkeys([source["heading"], *alternatives]))
             if any(not isinstance(t, str) or not t.strip() or len(t) > 1000 for t in texts) or len(source["heading"]) > 500:
                 row["errors"].append(f"Language {lang}: source heading/question exceeds the export field limit")
@@ -125,10 +136,20 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                 add_translations([candidate], tr)
                 intent = candidate
                 row["answers"][target].update(origin="translated", engines=getattr(tr, "trace_engines", []))
+                preserved = getattr(tr, "trace_terms", [])
+                if preserved:
+                    row["answers"][target]["preserved_terms"] = preserved
+                    row["warnings"].append(f"Language {target}: source-grounded/approved terms intentionally retained; see preserved_terms")
+                recoveries = getattr(tr, "trace_recoveries", [])
+                if recoveries:
+                    row["diagnostics"].append({"stage": "translation", "language": int(target), "status": "recovered", "attempts": recoveries})
                 if "local_model" in row["answers"][target]["engines"]:
                     row["answers"][target]["model"] = lm_model
             except TranslationError as exc:
                 row["answers"][target].update(origin="translation_failed", error=str(exc))
+                detail = {"stage": "translation", "language": int(target), "status": "failed", "code": exc.code, **exc.diagnostics}
+                row["diagnostics"].append(detail)
+                row["answers"][target]["error_code"] = exc.code
                 row["errors"].append(f"Language {target}: {exc}")
         elif len(unit["sources"]) == 1:
             row["answers"][str(3 - source_lang)].update(origin="translation_failed", error="Source answer could not be extracted")

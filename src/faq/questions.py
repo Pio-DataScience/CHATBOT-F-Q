@@ -245,6 +245,10 @@ def generate_questions_for_items(
     Returns:
         List of results with alternatives for each item
     """
+    if native_source:
+        from src.faq.native import generate_native_questions
+        return generate_native_questions(items[:limit] if limit else items, lm_client, qmin=qmin, qmax=qmax,
+                                         max_words=max_words, source_lang=source_lang, preserve_terms=preserve_terms, strict=strict)
     total_items = len(items[:limit] if limit else items)
     logger.info("=" * 80)
     logger.info("Starting resilient question generation for %d FAQ items", total_items)

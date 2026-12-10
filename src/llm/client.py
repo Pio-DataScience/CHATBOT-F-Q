@@ -20,6 +20,10 @@ class LLMEmptyResponseError(Exception):
     pass
 
 
+class LLMTruncatedResponseError(LLMEmptyResponseError):
+    """A larger bounded budget is needed, not the same transport retry."""
+
+
 class LMClient:
     def __init__(
         self,
@@ -154,16 +158,11 @@ class LMClient:
             # Get content field - reasoning models put final answer here AFTER reasoning
             content = message.get("content", "")
 
-            # Check if response was truncated DURING reasoning phase (content will be empty)
-            if finish_reason == "length" and not content:
-                logger.error(
-                    "Model hit token limit during reasoning phase - content field is empty"
-                )
-                logger.error(
-                    "This means max_tokens is too small. Need to increase it significantly."
-                )
-                raise LLMEmptyResponseError(
-                    "Response truncated during reasoning - increase max_tokens"
+            # Reject any token-limited response, even apparently complete JSON.
+            if finish_reason == "length":
+                logger.error("Model reached its response token limit; incomplete content rejected")
+                raise LLMTruncatedResponseError(
+                    "Response truncated (token limit) - increase max_tokens"
                 )
 
             # Validate content
@@ -283,6 +282,8 @@ class LMClient:
                 requests.exceptions.HTTPError,
                 LLMEmptyResponseError,
             ) as e:
+                if isinstance(e, LLMTruncatedResponseError):
+                    raise  # The native-question caller adjusts the token budget.
                 last_exception = e
 
                 if attempt < self.max_retries:

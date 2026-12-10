@@ -39,19 +39,27 @@ def request_json(base_url, model, messages, *, max_tokens=1500):
         content = choice["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise ModelResponseError("model returned empty content (possibly a reasoning-only response)")
-        content = content.strip()
-        # Some Qwen runtimes expose an empty/finished thinking prefix even in
-        # /no_think mode. Never read reasoning_content as the answer.
-        if content.startswith("<think>"):
-            end = content.find("</think>")
-            if end == -1:
-                raise ModelResponseError("model returned unfinished reasoning instead of JSON")
-            content = content[end + len("</think>"):].strip()
-        fenced = re.fullmatch(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL | re.IGNORECASE)
-        if fenced:
-            content = fenced.group(1).strip()
-        return json.loads(content)
+        return parse_json_content(content)
     except ModelResponseError:
         raise
     except (ValueError, KeyError, IndexError, TypeError):
+        raise ModelResponseError("model returned invalid JSON or an invalid response structure") from None
+
+
+def parse_json_content(content):
+    """Parse completed content only; never repair partial JSON into success."""
+    if not isinstance(content, str) or not content.strip():
+        raise ModelResponseError("model returned empty content")
+    content = content.strip()
+    if content.startswith("<think>"):
+        end = content.find("</think>")
+        if end == -1:
+            raise ModelResponseError("model returned unfinished reasoning instead of JSON")
+        content = content[end + len("</think>"):].strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        content = fenced.group(1).strip()
+    try:
+        return json.loads(content)
+    except ValueError:
         raise ModelResponseError("model returned invalid JSON or an invalid response structure") from None

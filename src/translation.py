@@ -16,6 +16,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Comment, NavigableString
 
 from src.llm.structured import ModelResponseError, request_json
+from src.processing_errors import failure_code
 from src.terminology import (
     html_name_spans, is_protected, mask_terms, placeholder_issue, restore_terms, validate_terms,
 )
@@ -30,6 +31,16 @@ _LOAD_LOCK = threading.Lock()
 
 class TranslationError(RuntimeError):
     """Translation cannot safely produce a complete bilingual package."""
+
+    def __init__(self, message, *, code=None, diagnostics=None):
+        super().__init__(message)
+        self.code = code or failure_code(message)
+        self.diagnostics = diagnostics or {}
+
+    def with_context(self, context):
+        return TranslationError(f"{context}: {self}", code=self.code,
+                                diagnostics={**self.diagnostics, "location": context + (
+                                    " / " + self.diagnostics["location"] if self.diagnostics.get("location") else "")})
 
 
 @lru_cache(maxsize=8)
@@ -91,6 +102,14 @@ def _result_issue(source: str, result, target: int, rules: dict) -> str | None:
     return None
 
 
+def _residual_tokens(result, target, rules):
+    if not isinstance(result, str):
+        return []
+    other = "LATIN" if target == 1 else "ARABIC"
+    words = re.findall(r"[^\W\d_]+", _prose(result, rules), re.UNICODE)
+    return list(dict.fromkeys(w[:40] for w in words if any(other in unicodedata.name(c, "") for c in w)))[:8]
+
+
 def language_issue_for_terms(value: str, lang: int, terms=()) -> str | None:
     masked, mapping = mask_terms(value, terms)
     rules = translation_rules()
@@ -103,6 +122,7 @@ class LocalModelFallback:
     def __init__(self, base_url: str, model: str):
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.last_attempts = []
 
     def translate(self, value: str, source: int, target: int, rules: dict) -> str:
         # Do not use LMClient: its minimum response length rejects short labels,
@@ -119,24 +139,39 @@ class LocalModelFallback:
             + "\n/no_think"
         )}, {"role": "user", "content": json.dumps({"text": value}, ensure_ascii=False)}]
         failure = "unknown response failure"
-        for attempt in range(1, 3):
+        self.last_attempts = []
+        attempt, attempts_allowed, token_budget = 0, 2, 1500
+        while attempt < attempts_allowed:
+            attempt += 1
             try:
-                data = request_json(self.base_url, self.model, messages)
+                data = request_json(self.base_url, self.model, messages, max_tokens=token_budget)
                 if not isinstance(data, dict) or set(data) != {"translation"}:
                     raise ModelResponseError("translation JSON must contain exactly one translation field")
                 result = data["translation"]
                 failure = _result_issue(value, result, target, rules)
                 if not failure:
+                    self.last_attempts.append({"attempt": attempt, "code": "accepted", "max_tokens": token_budget})
                     return result.strip()
             except ModelResponseError as exc:
                 failure = str(exc)
-            logging.getLogger(__name__).warning("Translation fallback attempt %d failed: %s", attempt, failure)
+            code = failure_code(failure)
+            event = {"attempt": attempt, "code": code, "max_tokens": token_budget}
+            if code == "language_validation":
+                event["residual_tokens"] = _residual_tokens(result, target, rules)
+            self.last_attempts.append(event)
+            logging.getLogger(__name__).warning("Translation fallback attempt %d failed: %s", attempt, code)
+            if code == "model_truncated":
+                # Never parse a truncated response as a successful translation.
+                # One extra bounded recovery request is allowed for this case.
+                attempts_allowed = 3
+                token_budget = min(6000, token_budget * 2)
             messages.append({"role": "user", "content": (
                 f"The previous attempt failed: {failure}. Translate all non-protected prose into {LANGUAGES[target]}. "
                 "Preserve the supplied placeholders exactly; do not declare additional protected names. Return only the required JSON. /no_think"
             )})
         guidance = " Review document-specific names if this is a product/identifier; do not exempt ordinary prose." if "untranslated" in failure else ""
-        raise TranslationError(f"Local AI translation fallback failed: {failure}.{guidance} No bilingual package was published.")
+        raise TranslationError(f"Local AI translation fallback failed: {failure}.{guidance} No bilingual package was published.",
+                               code=failure_code(failure), diagnostics={"attempts": self.last_attempts})
 
 
 def packages_dir() -> Path:
@@ -255,13 +290,38 @@ class Translator:
         self._rules = translation_rules()
         self._cache_engines = {}
         self._trace_engines = set()
+        self._document_terms = ()
+        self._cache_terms = {}
+        self._trace_terms = set()
+        self._trace_recoveries = []
+
+    def set_document_terms(self, terms):
+        from src.document_terms import MAX_DOCUMENT_TERMS
+        if not isinstance(terms, list) or len(terms) > MAX_DOCUMENT_TERMS or any(
+            not isinstance(t, str) or not t.strip() or len(t) > 100 or len(t.split()) > 4 for t in terms
+        ):
+            raise ValueError("Invalid source-grounded document terms")
+        self._document_terms = tuple(dict.fromkeys(terms))
+        self._cache.clear()
+        self._cache_engines = {}
+        self._cache_terms = {}
 
     def reset_trace(self):
         self._trace_engines = set()
+        self._trace_terms = set()
+        self._trace_recoveries = []
 
     @property
     def trace_engines(self):
         return sorted(getattr(self, "_trace_engines", set()))
+
+    @property
+    def trace_terms(self):
+        return sorted(getattr(self, "_trace_terms", set()))
+
+    @property
+    def trace_recoveries(self):
+        return list(getattr(self, "_trace_recoveries", []))
 
     def text(self, value: str, *, _protected_spans=()) -> str:
         if not isinstance(value, str):
@@ -272,7 +332,8 @@ class Translator:
         output = []
         rules = getattr(self, "_rules", None) or translation_rules()
         glossary = rules[f"{LANGUAGES[self.source_lang]}-{LANGUAGES[self.target_lang]}"]
-        masked, mapping = mask_terms(value, getattr(self, "_preserve_terms", ()), _protected_spans)
+        terms = (*getattr(self, "_preserve_terms", ()), *getattr(self, "_document_terms", ()))
+        masked, mapping = mask_terms(value, terms, _protected_spans)
         for chunk in _chunks(masked):
             match = re.fullmatch(r"(\s*)(.*?)(\s*)", chunk, re.DOTALL)
             leading, core, trailing = match.groups()
@@ -306,9 +367,20 @@ class Translator:
                     fallback = getattr(self, "_fallback", None)
                     if fallback is None:
                         raise TranslationError(
-                            f"Translation validation failed ({issue}). Enable the local AI fallback or review document-specific names; no bilingual package was published."
+                            f"Translation validation failed ({issue}). Enable the local AI fallback or review document-specific names; no bilingual package was published.",
+                            diagnostics={"residual_tokens": _residual_tokens(result, self.target_lang, chunk_rules)} if failure_code(issue) == "language_validation" else None,
                         )
-                    result = fallback.translate(core, self.source_lang, self.target_lang, chunk_rules)
+                    try:
+                        result = fallback.translate(core, self.source_lang, self.target_lang, chunk_rules)
+                    except TranslationError as exc:
+                        # Diagnostic tokens stay in the authenticated report,
+                        # not normal logs. Never retain whole model responses.
+                        raise TranslationError(str(exc), code=exc.code, diagnostics=exc.diagnostics) from exc
+                    attempts = getattr(fallback, "last_attempts", [])
+                    if isinstance(attempts, list) and len(attempts) > 1:
+                        if not hasattr(self, "_trace_recoveries"):
+                            self._trace_recoveries = []
+                        self._trace_recoveries.extend(attempts[:max(0, 256 - len(self._trace_recoveries))])
                     engine = "local_model"
                     issue = _result_issue(core, result, self.target_lang, chunk_rules)
                     if issue:
@@ -316,19 +388,27 @@ class Translator:
                 if len(self._cache) >= 4096:
                     self._cache.clear()
                     getattr(self, "_cache_engines", {}).clear()
+                    getattr(self, "_cache_terms", {}).clear()
                 self._cache[cache_key] = restore_terms(result.strip(), tokens)
                 if not hasattr(self, "_cache_engines"):
                     self._cache_engines = {}
                 self._cache_engines[cache_key] = {engine} if engine else set()
+                if not hasattr(self, "_cache_terms"):
+                    self._cache_terms = {}
+                self._cache_terms[cache_key] = set(tokens.values())
             if not hasattr(self, "_trace_engines"):
                 self._trace_engines = set()
             self._trace_engines.update(getattr(self, "_cache_engines", {}).get(cache_key, set()))
+            if not hasattr(self, "_trace_terms"):
+                self._trace_terms = set()
+            self._trace_terms.update(getattr(self, "_cache_terms", {}).get(cache_key, set()))
             output.append(leading + self._cache[cache_key] + trailing)
         return "".join(output)
 
     def html(self, value: str) -> str:
         soup = BeautifulSoup(value, "html.parser")
-        protected_spans = html_name_spans(soup, getattr(self, "_preserve_terms", ()))
+        terms = (*getattr(self, "_preserve_terms", ()), *getattr(self, "_document_terms", ()))
+        protected_spans = html_name_spans(soup, terms)
         for index, node in enumerate(list(soup.find_all(string=True)), 1):
             if not isinstance(node, NavigableString) or isinstance(node, Comment):
                 continue
@@ -339,7 +419,7 @@ class Translator:
                 translated = self.text(str(node), _protected_spans=spans) if spans else self.text(str(node))
                 node.replace_with(translated)
             except TranslationError as exc:
-                raise TranslationError(f"Answer text node {index}: {exc}") from exc
+                raise exc.with_context(f"Answer text node {index}") from exc
         for element in soup.find_all(attrs={"dir": True}):
             element["dir"] = "rtl" if self.target_lang == 1 else "ltr"
         for element in soup.find_all(attrs={"lang": True}):
@@ -354,7 +434,7 @@ class Translator:
                     try:
                         element[attribute] = self.text(element[attribute])
                     except TranslationError as exc:
-                        raise TranslationError(f"Answer {element.name} {attribute} attribute: {exc}") from exc
+                        raise exc.with_context(f"Answer {element.name} {attribute} attribute") from exc
         root = soup.select_one("div.faq-a")
         if root is not None:
             root["dir"] = "rtl" if self.target_lang == 1 else "ltr"
@@ -370,7 +450,7 @@ def add_translations(intents: list[dict], translator: Translator) -> None:
         try:
             result = translator.text(value)
         except TranslationError as exc:
-            raise TranslationError(f"Translated {label}: {exc}") from exc
+            raise exc.with_context(f"Translated {label}") from exc
         if not isinstance(result, str) or not result.strip() or len(result) > maximum:
             raise TranslationError(f"Translated {label} must be non-empty and at most {maximum} characters; no text was truncated.")
         return result
@@ -389,4 +469,4 @@ def add_translations(intents: list[dict], translator: Translator) -> None:
         try:
             intent["answers"][str(target)] = translator.html(intent["answers"][str(source)])
         except TranslationError as exc:
-            raise TranslationError(f"Translated answer (intent {order}): {exc}") from exc
+            raise exc.with_context(f"Translated answer (intent {order})") from exc

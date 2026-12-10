@@ -15,3 +15,5 @@ results.json
 /FAQ*
 /models/
 *.docx
+
+processing-results.json

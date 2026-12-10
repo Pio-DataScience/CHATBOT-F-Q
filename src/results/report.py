@@ -61,6 +61,23 @@ def validate_report(report, *, job_id, bundle_sha256=None, intent_keys=None, com
                 raise ValueError("Processing report has duplicate/invalid source sections")
             source_ids.add(key)
             inventory_by_id[key] = section
+    terminology = report.get("terminology", {})
+    automatic = terminology.get("source_grounded") if isinstance(terminology, dict) else None
+    if automatic is not None:
+        from src.document_terms import MAX_DOCUMENT_TERMS
+        if not isinstance(automatic, dict) or set(automatic) != {"policy", "terms", "warnings"} or automatic["policy"] != "source_grounded/1" or not isinstance(automatic["terms"], list) or len(automatic["terms"]) > MAX_DOCUMENT_TERMS:
+            raise ValueError("Invalid source-grounded terminology audit")
+        if not isinstance(automatic["warnings"], list) or any(not isinstance(w, str) or len(w) > 500 for w in automatic["warnings"]):
+            raise ValueError("Invalid source-grounded terminology warnings")
+        for term in automatic["terms"]:
+            if not isinstance(term, dict) or set(term) != {"text", "reason", "source_language", "source_section_id"}:
+                raise ValueError("Invalid source-grounded term evidence")
+            if not isinstance(term["text"], str) or not term["text"].strip() or len(term["text"]) > 100 or len(term["text"].split()) > 4:
+                raise ValueError("Source-grounded terms must be bounded identifiers/labels")
+            if term["reason"] not in {"short_label_in_arabic_original", "source_code_notation", "source_function_or_operator_list", "source_identifier_spelling", "source_name_context"}:
+                raise ValueError("Unknown source-grounded term evidence policy")
+            if type(term["source_language"]) is not int or term["source_language"] not in langs or not isinstance(term["source_section_id"], str) or term["source_section_id"] not in source_ids or not term["source_section_id"].startswith(str(term["source_language"]) + ":"):
+                raise ValueError("Source-grounded term evidence is not bound to a source section")
     seen, keys = set(), set()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("intent_key"), str) or not re.fullmatch(r"[0-9a-f]{32}", row["intent_key"]) or row["intent_key"] in keys:
@@ -136,4 +153,5 @@ def answer_label(provenance, lang):
         return f"{name}: {reason} — translation failed, retry required"
     if provenance.get("origin") == "pending_translation":
         return f"{name}: {reason} — translation pending, not published"
-    return f"{name}: {reason} — machine-translated"
+    retained = " (source terms retained)" if provenance.get("preserved_terms") else ""
+    return f"{name}: {reason} — machine-translated{retained}"

@@ -128,6 +128,13 @@ def show_processing_report(report):
     from src.results.report import answer_label
     st.subheader("Section source and translation report")
     st.write(report.get("summary", {"status": report.get("status")}))
+    terms = report.get("terminology", {}).get("source_grounded", {})
+    if terms.get("terms"):
+        with st.expander("Source-grounded terms retained in translations"):
+            st.caption("These are bounded identifiers/labels evidenced in the originals, not a blanket exemption for English prose.")
+            st.dataframe(terms["terms"], hide_index=True)
+    for warning in terms.get("warnings", []):
+        st.warning(warning)
     if report.get("status") != "complete":
         st.warning("No partial bilingual package was published. All source sections remain in this report. Fix/retry failed translations or question generation and compile again.")
     rows = []
@@ -139,8 +146,13 @@ def show_processing_report(report):
             "Arabic origin": answer_label(section.get("answers", {}).get("1", {}), 1),
             "English origin": answer_label(section.get("answers", {}).get("2", {}), 2),
             "Warnings": "; ".join(section.get("warnings", [])), "Errors": "; ".join(section.get("errors", [])),
+            "Error types": ", ".join(dict.fromkeys(d.get("code", "") for d in section.get("diagnostics", []) if d.get("status") == "failed")),
         })
     st.dataframe(rows, hide_index=True)
+    diagnostics = [{"intent_key": section["intent_key"], **detail} for section in report.get("sections", []) for detail in section.get("diagnostics", [])]
+    if diagnostics:
+        with st.expander("Processing attempts and recovery details"):
+            st.json(diagnostics)
     st.download_button("Download processing report", json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"),
                        file_name=f"{report.get('job_id', 'hybrid')}.processing.json", mime="application/json")
 

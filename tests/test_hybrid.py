@@ -163,7 +163,7 @@ def test_native_question_generation_uses_each_original_and_blocks_failed_request
         client.return_value.chat.return_value = '{"alternatives":["How do I use this?"]}'
         result, _ = compile_fixture(tmp_path, gen_questions=True, qmin=1)
     assert not result["success"]
-    assert client.return_value.chat.call_count == 2
+    assert client.return_value.chat.call_count == 4  # three Arabic recovery attempts, one successful English request
     prompts = [json.dumps(call.args[0], ensure_ascii=False) for call in client.return_value.chat.call_args_list]
     assert any("الإجابة العربية الأصلية" in p and "Original English answer" not in p for p in prompts)
     assert any("Original English answer" in p and "الإجابة العربية الأصلية" not in p for p in prompts)
@@ -255,8 +255,8 @@ def test_qwen_fallback_can_run_without_argos_only_when_explicitly_enabled():
 
 def test_lgm_sources_have_no_heading_loss_and_no_number_only_action_pairings():
     root = Path(__file__).resolve().parents[1]
-    en_path = root / "Interface User Manual-Bank-BI-Group Management (LGM).docx"
-    ar_path = root / "Interface User Manual-Bank-BI-Group Management (LGM)-AR.docx"
+    en_path = root / "word-docs" / "Interface User Manual-Bank-BI-Group Management (LGM).docx"
+    ar_path = root / "word-docs" / "Interface User Manual-Bank-BI-Group Management (LGM)-AR.docx"
     if not en_path.exists() or not ar_path.exists():
         pytest.skip("User-provided LGM manuals are not part of the repository")
     docs = [extract_document(en_path, 2), extract_document(ar_path, 1)]
