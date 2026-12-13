@@ -216,6 +216,35 @@ def test_failed_translations_keep_every_section_visible_without_a_partial_zip(tm
     assert all("retry required" in answer_label(a, lang) for r in report["sections"] for lang, a in r["answers"].items() if a["origin"] == "translation_failed")
 
 
+def test_same_background_job_reuses_validated_sections_and_reprocesses_only_failed_ones(tmp_path):
+    source = write_docx(tmp_path / "manual.docx", [(1, "First topic", "First answer"), (1, "Second topic", "Second answer")])
+    job_id = uuid.uuid4().hex
+    options = pio_options(filename=source.name, created_by="Test", country_code=1, inst_code=1, bank_map_code="TEST")
+    settings = dict(paths={2: source}, job_id=job_id, options=options, console=1, subconsole=0,
+                    gen_questions=True, qmin=1, checkpoint_dir=tmp_path / "accepted", portal_preview=True)
+
+    def run(attempt, fail):
+        translator = fake_translator(2)
+        initial = translator._translator.translate
+        def translate(text):
+            if fail and "Second" in text:
+                return text
+            return initial(text)
+        translator._translator.translate = Mock(side_effect=translate)
+        with patch("src.faq.hybrid.LMClient") as model:
+            model.return_value.chat.return_value = '{"alternatives":["How do I use this feature?"]}'
+            result = compile_hybrid(**settings, work_dir=tmp_path / attempt / "work", job_dir=tmp_path / attempt / job_id,
+                                    translator_factory=lambda lang: translator)
+        return result, model.return_value.chat.call_count, translator._translator.translate.call_args_list
+
+    first, question_calls, _ = run("first", True)
+    assert not first["success"] and first["report"]["summary"]["failed_intents"] == 1 and question_calls == 2
+    continued, question_calls, text_calls = run("second", False)
+    assert continued["success"] and question_calls == 0
+    assert text_calls and all("First" not in call.args[0] for call in text_calls)
+    assert [r["intent_key"] for r in first["report"]["sections"]] == [r["intent_key"] for r in continued["report"]["sections"]]
+
+
 def test_report_checks_cannot_claim_complete_after_dropping_source_sections(tmp_path):
     result, _ = compile_fixture(tmp_path, extra=True)
     report = copy.deepcopy(result["report"])

@@ -4,6 +4,7 @@
 def failure_code(message):
     text = str(message).lower()
     for needles, code in (
+        (("numeric facts changed",), "numeric_validation"),
         (("truncat", "token limit", "max_tokens"), "model_truncated"),
         (("timed out", "timeout"), "model_timeout"),
         (("could not be reached", "connection"), "model_unreachable"),

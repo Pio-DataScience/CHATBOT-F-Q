@@ -36,6 +36,8 @@ def build_parser():
     p.add_argument("--english-in", help="English original DOCX for hybrid mode")
     p.add_argument("--arabic-in", help="Arabic original DOCX for hybrid mode")
     p.add_argument("--alignment-file", help="JSON document_hashes/matches explicitly reviewed for hybrid mode")
+    p.add_argument("--portal-preview", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--section-checkpoints", help=argparse.SUPPRESS)
     p.add_argument("--out", dest="outdir", default="out", help="Work output folder")
     p.add_argument(
         "--mode",
@@ -187,7 +189,8 @@ def main(argv=None):
                 console=args.console, subconsole=args.sub_console, gen_questions=args.gen_questions,
                 lm_base=args.lm_base, lm_model=args.lm_model, qmin=args.qmin, qmax=args.qmax,
                 q_max_words=args.q_max_words, translation_fallback=args.translation_fallback,
-                preserve_terms=approved_terms, alignment=alignment,
+                preserve_terms=approved_terms, alignment=alignment, portal_preview=args.portal_preview,
+                checkpoint_dir=args.section_checkpoints,
             )
             if not result["success"]:
                 return compilation_failure(result["detail"])

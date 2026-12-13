@@ -223,7 +223,7 @@ def html_to_compact_text(answer_html: str, max_chars: int = 15000) -> str:
 
 def generate_questions_for_items(
     items, lm_client, qmin=3, qmax=8, max_words=12, limit=None,
-    source_lang=None, strict=False, preserve_terms=(), native_source=False,
+    source_lang=None, strict=False, preserve_terms=(), native_source=False, on_result=None,
 ):
     """
     Generate alternative questions for FAQ items using LLM.
@@ -248,24 +248,24 @@ def generate_questions_for_items(
     if native_source:
         from src.faq.native import generate_native_questions
         return generate_native_questions(items[:limit] if limit else items, lm_client, qmin=qmin, qmax=qmax,
-                                         max_words=max_words, source_lang=source_lang, preserve_terms=preserve_terms, strict=strict)
+                                         max_words=max_words, source_lang=source_lang, preserve_terms=preserve_terms,
+                                         strict=strict, on_result=on_result)
+    from src.llm.progress import QuestionProgress
+    from src.processing_errors import failure_code
     total_items = len(items[:limit] if limit else items)
-    logger.info("=" * 80)
-    logger.info("Starting resilient question generation for %d FAQ items", total_items)
+    progress = QuestionProgress(logger, total_items, lm_client, source_lang=source_lang, mode="single")
     logger.info("Parameters: qmin=%d, qmax=%d, max_words=%d", qmin, qmax, max_words)
     logger.info("LLM client configured with automatic retry and validation")
     logger.info("=" * 80)
 
     results = []
-    successful = 0
-    failed = 0
     failed_items = []
 
     for i, item in enumerate(items[:limit] if limit else items):
         item_num = i + 1
         logger.info("")
         logger.info("=" * 80)
-        logger.info("Processing item %d/%d: %s", item_num, total_items, item["slug"])
+        progress.start_item(item["slug"])
         logger.info("=" * 80)
 
         heading = item["heading"]
@@ -289,6 +289,7 @@ def generate_questions_for_items(
             
             # LLM client will handle retries internally
             token_budget = max(512, min(4096, qmax * max_words * 6 + 128)) if native_source else 256
+            progress.model_call(1, 1, token_budget)
             content = lm_client.chat(messages, max_tokens=token_budget)
 
             logger.debug("→ Parsing LLM response for alternatives")
@@ -302,47 +303,48 @@ def generate_questions_for_items(
                     invalid = any(language_issue_for_terms(text, source_lang, preserve_terms) for text in alternatives)
                 if invalid:
                     raise ValueError("Generated alternatives do not match the selected source language")
-            successful += 1
 
             logger.info("✓ Successfully generated %d alternatives for %s",
                         len(alternatives), item["slug"])
             logger.info("  Alternatives: %s", alternatives[:3])  # Show first 3
 
         except json.JSONDecodeError as e:
+            logger.warning("Question section %s attempt 1/1 failed: invalid_model_json", item["slug"])
             logger.error("✗ JSON parsing failed for item %s: %s", item["slug"], e)
             logger.error("  This may indicate malformed LLM response")
             logger.debug("Full error details:", exc_info=True)
             alternatives = []
-            failed += 1
             failed_items.append({
                 "item": item["slug"],
                 "error": f"JSON parsing error: {str(e)}"
             })
 
         except ValueError as e:
+            logger.warning("Question section %s attempt 1/1 failed: %s", item["slug"], failure_code(e))
             logger.error("✗ Validation failed for item %s: %s", item["slug"], e)
             logger.error("  LLM response did not meet quality requirements")
             logger.debug("Full error details:", exc_info=True)
             alternatives = []
-            failed += 1
             failed_items.append({
                 "item": item["slug"],
                 "error": f"Validation error: {str(e)}"
             })
 
         except Exception as e:
+            logger.warning("Question section %s attempt 1/1 failed: %s", item["slug"], failure_code(e))
             logger.error("✗ Failed to generate questions for item %s: %s",
                          item["slug"], e)
             logger.error("  Error type: %s", type(e).__name__)
             logger.debug("Full error details:", exc_info=True)
             alternatives = []
-            failed += 1
             failed_items.append({
                 "item": item["slug"],
                 "error": f"{type(e).__name__}: {str(e)}"
             })
 
+        progress.record(bool(alternatives))
         if strict and not alternatives:
+            progress.finish(stopped=True)
             raise ValueError(
                 f"Requested question generation failed for section {item_num}. "
                 "Check the question model/settings or disable alternative questions; no bilingual package was published."
@@ -355,23 +357,7 @@ def generate_questions_for_items(
         }
         results.append(result)
 
-        # Progress summary
-        logger.info("-" * 80)
-        logger.info("Item %d/%d completed | Success: %d | Failed: %d | Rate: %.1f%%",
-                    item_num, total_items, successful, failed,
-                    (successful / item_num * 100))
-        logger.info("-" * 80)
-
-    # Final summary
-    logger.info("")
-    logger.info("=" * 80)
-    logger.info("QUESTION GENERATION COMPLETED")
-    logger.info("=" * 80)
-    logger.info("Total items processed: %d", total_items)
-    logger.info("✓ Successful: %d (%.1f%%)", successful,
-                (successful / total_items * 100) if total_items > 0 else 0)
-    logger.info("✗ Failed: %d (%.1f%%)", failed,
-                (failed / total_items * 100) if total_items > 0 else 0)
+    progress.finish()
     
     if failed_items:
         logger.warning("")

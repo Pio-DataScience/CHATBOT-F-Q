@@ -240,7 +240,7 @@ def restore_terms(value, mapping):
     return value
 
 
-def html_name_spans(soup, terms):
+def html_name_spans(soup, terms, *, find_spans=None):
     """Map approved full-name occurrences across inline tags to text nodes."""
     groups, run, current_block = [], [], None
 
@@ -268,7 +268,7 @@ def html_name_spans(soup, terms):
     result = {}
     for nodes in groups:
         joined = "".join(str(node) for node in nodes)
-        spans = term_spans(joined, terms)
+        spans = find_spans(joined) if find_spans else term_spans(joined, terms)
         offset = 0
         for node in nodes:
             end = offset + len(str(node))

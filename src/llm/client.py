@@ -56,6 +56,7 @@ class LMClient:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.backoff_factor = backoff_factor
+        self._requests = self._complete_payloads = self._failed_requests = 0
 
         logger.info("Initializing LLM client with resilient configuration")
         logger.info("Base URL: %s", self.base)
@@ -68,6 +69,11 @@ class LMClient:
             self.retry_delay,
             self.backoff_factor,
         )
+
+    @property
+    def request_stats(self):
+        return {"requests": self._requests, "complete_payloads": self._complete_payloads,
+                "failed_requests": self._failed_requests}
 
     def _is_valid_response(self, content):
         """
@@ -129,13 +135,19 @@ class LMClient:
             Various exceptions for different failure modes
         """
         start_time = time.time()
+        self._requests += 1
+        request_number = self._requests
+        complete, http_status, finish_reason, content_chars = False, "unknown", "unknown", 0
 
         logger.info(
             "[Attempt %d/%d] Sending request to LLM API", attempt, self.max_retries
         )
+        logger.info("LM Studio HTTP request %d | max_tokens=%s | Prior complete payloads: %d | Prior failed requests: %d",
+                    request_number, payload.get("max_tokens", "default"), self._complete_payloads, self._failed_requests)
 
         try:
             r = requests.post(url, json=payload, timeout=self.timeout)
+            http_status = r.status_code
             elapsed = time.time() - start_time
 
             logger.debug("Request completed in %.2f seconds", elapsed)
@@ -157,6 +169,7 @@ class LMClient:
 
             # Get content field - reasoning models put final answer here AFTER reasoning
             content = message.get("content", "")
+            content_chars = len(content) if isinstance(content, str) else 0
 
             # Reject any token-limited response, even apparently complete JSON.
             if finish_reason == "length":
@@ -193,6 +206,7 @@ class LMClient:
                 content[:200] + "..." if len(content) > 200 else content,
             )
 
+            complete = True
             return content
 
         except requests.exceptions.Timeout:
@@ -216,6 +230,14 @@ class LMClient:
         except Exception as e:
             logger.error("✗ Unexpected error during LLM request: %s", e)
             raise
+        finally:
+            self._complete_payloads += int(complete)
+            self._failed_requests += int(not complete)
+            logger.info("LM Studio HTTP request %d finished | HTTP: %s | finish_reason: %s | Characters: %d | Elapsed: %.2fs",
+                        request_number, http_status, finish_reason, content_chars, time.time() - start_time)
+            logger.info("Client HTTP totals | Requests: %d | Complete payloads: %d | Failed requests: %d | Payload rate: %.1f%% (content validation follows)",
+                        self._requests, self._complete_payloads, self._failed_requests,
+                        self._complete_payloads / self._requests * 100)
 
     def chat(self, messages, max_tokens=1024):
         """

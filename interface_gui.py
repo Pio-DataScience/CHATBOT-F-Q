@@ -426,9 +426,7 @@ def main():
                 key="names_reviewed",
             )
 
-    ready = True
     if translate:
-        ready = False
         if lang is None:
             st.caption("Select the document language to check translation availability.")
         else:
@@ -437,11 +435,10 @@ def main():
                 response = requests.get(f"{API_BASE_URL}/translation/status", timeout=10)
                 response.raise_for_status()
                 state = response.json().get("directions", {}).get(direction, {})
-                ready = bool(state.get("ready"))
-                if not ready:
-                    st.warning(state.get("error") or "Translation models are not ready. Select source-only output to compile without translation.")
+                if not state.get("ready"):
+                    st.warning(state.get("error") or "Argos is not ready. Any unavailable translations will be marked in the portal.")
             except (requests.exceptions.RequestException, ValueError):
-                st.warning("Translation readiness is unavailable. Select source-only output to compile without translation.")
+                st.warning("Translation readiness could not be checked. You can still submit the job.")
         st.caption(
             "Translation retains the original and adds the other language to each intent. "
             "Review banking terminology; text inside screenshots is not translated."
@@ -450,7 +447,7 @@ def main():
         st.info(f"Output: {language} original" + (f" + {'Arabic' if lang == 2 else 'English'} translation" if translate else " only (no translation requested)"))
     compile_clicked = st.button(
         "Compile Document", type="primary", use_container_width=True,
-        disabled=not product_enabled or console_id is None or not ready,
+        disabled=not product_enabled or console_id is None or (translate and lang is None),
     )
     if compile_clicked:
         if uploaded_file is None:
@@ -488,6 +485,7 @@ def main():
             "translate": translate,
             "translation_fallback": translation_fallback,
             "processing_mode": "hybrid" if hybrid else "single",
+            "background": hybrid or translate,
             "alignment_review": alignment_review,
             "hybrid_document_hashes": json.dumps(source_hashes) if hybrid else "{}",
             "preserve_terms": json.dumps(approved_terms, ensure_ascii=True),
@@ -504,6 +502,11 @@ def main():
             result = compile_document(uploaded_file, params, english_file=english_file, arabic_file=arabic_file) if hybrid else compile_document(uploaded_file, params)
 
         if result:
+            if result.get("status") == "queued":
+                st.success(f"Upload accepted. Job ID: {result['job_id']}")
+                st.info("Processing continues on the server. The portal shows progress and results when available.")
+                st.markdown(f"[Open job in the results portal]({result['portal_url']})")
+                return
             if result.get("processing_report"):
                 st.session_state["last_processing_report"] = result["processing_report"]
             job_id = result.get("job_id", "Unknown")

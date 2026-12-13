@@ -111,6 +111,48 @@ def test_untranslated_partial_and_nonprose_results_are_rejected_before_cache(res
     assert tr._cache == {}
 
 
+def test_argos_recovery_leaves_opaque_terms_out_of_clause_model_inputs():
+    from src.terminology import PLACEHOLDER_RE
+    tr = translator()
+    tr._argos_recovery = True
+    tr.reset_trace()
+    tr.set_document_terms(["OnBase"])
+    def engine(text):
+        if PLACEHOLDER_RE.search(text):
+            return "فقدان الاسم"
+        return {"Upload to": "ارفع إلى", "and keep 5 copies.": "واحتفظ بـ ٥ نسخ."}[text]
+    with patch.object(tr._translator, "translate", side_effect=engine):
+        assert tr.text("Upload to OnBase and keep 5 copies.") == "ارفع إلى OnBase واحتفظ بـ ٥ نسخ."
+    assert tr.trace_engines == ["argos"]
+    assert tr.trace_terms == ["OnBase"]
+    assert tr.trace_recoveries[0]["code"] == "argos_clause_recovery"
+
+
+def test_auto_terms_do_not_protect_partial_title_case_labels_even_across_inline_tags():
+    tr = translator()
+    tr.set_document_terms(["Legal", "Flag"])
+    assert tr.text("Broken Flag") == "ترجمة"
+    result = tr.html('<div class="faq-a"><b>Legal</b> Fees</div>')
+    assert 'Legal' not in result and '<b>' in result
+    assert tr.text("Flag") == "Flag"
+
+
+def test_acronym_plural_is_allowed_but_ordinary_english_and_numeric_changes_are_not():
+    tr = translator()
+    tr._argos_recovery = True
+    tr.reset_trace()
+    with patch.object(tr._translator, "translate", return_value="صدّر ٥ ملفات PDFs"):
+        assert tr.text("Export 5 PDF files") == "صدّر ٥ ملفات PDFs"
+    with patch.object(tr._translator, "translate", return_value="صدّر ٦ ملفات PDFs"):
+        with pytest.raises(TranslationError) as error:
+            tr.text("Save 5 PDF files")
+    assert error.value.code == "numeric_validation"
+    with patch.object(tr._translator, "translate", return_value="صدّر PDFwhatever"):
+        with pytest.raises(TranslationError) as error:
+            tr.text("Export documents")
+    assert error.value.code == "language_validation"
+
+
 def test_glossary_and_approved_identifiers_do_not_need_a_fallback():
     tr = translator()
     assert tr.text("Add Flag") == "إضافة علامة"

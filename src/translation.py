@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup, Comment, NavigableString
 from src.llm.structured import ModelResponseError, request_json
 from src.processing_errors import failure_code
 from src.terminology import (
-    html_name_spans, is_protected, mask_terms, placeholder_issue, restore_terms, validate_terms,
+    PLACEHOLDER_RE, html_name_spans, is_protected, mask_terms, placeholder_issue, restore_terms, term_spans, validate_terms,
 )
 
 
@@ -27,6 +27,7 @@ LANGUAGES = {1: "ar", 2: "en"}
 MODEL_VERSION = "1.0"
 MAX_CHUNK_CHARS = 400
 _LOAD_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
 class TranslationError(RuntimeError):
@@ -71,7 +72,10 @@ def _prose(value: str, rules: dict) -> str:
     # arbitrary capitalized words (e.g. EDIT is still translatable prose).
     value = re.sub(r"(?:https?://|mailto:)\S+|\b[\w.+-]+@[\w.-]+\.[\w-]+", "", value)
     for term in sorted(rules["preserve"], key=len, reverse=True):
-        value = re.sub(r"(?<!\w)" + re.escape(term) + r"(?!\w)", "", value)
+        # Compact uppercase acronyms may have the ordinary Latin plural suffix
+        # (PDFs, CIFs). Do not accept prefixes of longer words or other suffixes.
+        suffix = r"s?" if re.fullmatch(r"[A-Z]{2,6}", term) else ""
+        value = re.sub(r"(?<!\w)" + re.escape(term) + suffix + r"(?!\w)", "", value)
     return value
 
 
@@ -123,6 +127,16 @@ class LocalModelFallback:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.last_attempts = []
+        self._successful = self._failed = self._recovered = self._model_calls = 0
+
+    def _log_result(self, success, attempts):
+        self._successful += int(success)
+        self._failed += int(not success)
+        self._recovered += int(success and attempts > 1)
+        processed = self._successful + self._failed
+        logger.info("Translation fallback totals | Segments processed: %d | Success: %d | Failed: %d | Rate: %.1f%% | Recovered: %d | Model calls: %d",
+                    processed, self._successful, self._failed, self._successful / processed * 100,
+                    self._recovered, self._model_calls)
 
     def translate(self, value: str, source: int, target: int, rules: dict) -> str:
         # Do not use LMClient: its minimum response length rejects short labels,
@@ -141,8 +155,13 @@ class LocalModelFallback:
         failure = "unknown response failure"
         self.last_attempts = []
         attempt, attempts_allowed, token_budget = 0, 2, 1500
+        logger.info("Translation fallback segment %d | Direction: %s->%s | Up to 2 attempts, or 3 after truncation",
+                    self._successful + self._failed + 1, LANGUAGES[source], LANGUAGES[target])
         while attempt < attempts_allowed:
             attempt += 1
+            self._model_calls += 1
+            logger.info("Translation fallback model call %d | Attempt %d/%d | max_tokens=%d",
+                        self._model_calls, attempt, attempts_allowed, token_budget)
             try:
                 data = request_json(self.base_url, self.model, messages, max_tokens=token_budget)
                 if not isinstance(data, dict) or set(data) != {"translation"}:
@@ -151,6 +170,8 @@ class LocalModelFallback:
                 failure = _result_issue(value, result, target, rules)
                 if not failure:
                     self.last_attempts.append({"attempt": attempt, "code": "accepted", "max_tokens": token_budget})
+                    logger.info("Translation fallback segment accepted after %d attempt(s)", attempt)
+                    self._log_result(True, attempt)
                     return result.strip()
             except ModelResponseError as exc:
                 failure = str(exc)
@@ -165,11 +186,13 @@ class LocalModelFallback:
                 # One extra bounded recovery request is allowed for this case.
                 attempts_allowed = 3
                 token_budget = min(6000, token_budget * 2)
+                logger.info("Translation truncation recovery | Next max_tokens=%d | Attempt limit=%d", token_budget, attempts_allowed)
             messages.append({"role": "user", "content": (
                 f"The previous attempt failed: {failure}. Translate all non-protected prose into {LANGUAGES[target]}. "
                 "Preserve the supplied placeholders exactly; do not declare additional protected names. Return only the required JSON. /no_think"
             )})
         guidance = " Review document-specific names if this is a product/identifier; do not exempt ordinary prose." if "untranslated" in failure else ""
+        self._log_result(False, attempt)
         raise TranslationError(f"Local AI translation fallback failed: {failure}.{guidance} No bilingual package was published.",
                                code=failure_code(failure), diagnostics={"attempts": self.last_attempts})
 
@@ -239,6 +262,21 @@ def _chunks(text: str) -> list[str]:
     return pieces
 
 
+def _comparison_numbers(text):
+    # Preserve numeric facts during recovery. Normalize Arabic decimal digits
+    # and separators, but keep the order and distinguish 1.5 from 15.
+    text = PLACEHOLDER_RE.sub(" ", text).translate(str.maketrans("٫٬", ".,"))
+    return ["".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in value).replace(",", "")
+            for value in re.findall(r"\d+(?:,\d{3}(?!\d))*(?:\.\d+)?", text)]
+
+
+def _recovery_parts(value, preserve=()):
+    """Retry complete sentences/clauses, with opaque terms held outside Argos."""
+    acronyms = [re.escape(term) for term in preserve if re.fullmatch(r"[A-Z]{2,6}", term)]
+    codes = r"|(?<!\w)(?:" + "|".join(acronyms) + r")s?(?!\w)" if acronyms else ""
+    return re.split(r"(" + PLACEHOLDER_RE.pattern + codes + r"|(?<=[.!?؟؛:])\s+|\s*[;؛—–>]\s*|(?<=,)\s+)", value)
+
+
 class _OfflineSentencizer:
     def split_sentences(self, text):
         # Argos normally loads a second NLP model for sentence splitting. Our
@@ -294,6 +332,48 @@ class Translator:
         self._cache_terms = {}
         self._trace_terms = set()
         self._trace_recoveries = []
+        self._argos_recovery = True
+
+    def _protected_spans(self, value):
+        explicit = term_spans(value, getattr(self, "_preserve_terms", ()))
+        automatic = []
+        for start, end in term_spans(value, getattr(self, "_document_terms", ())):
+            label = value[start:end]
+            # An ordinary title-cased word evidenced as a standalone label is
+            # not evidence for part of a different title (Legal Fees, Broken Flag).
+            if re.fullmatch(r"[A-Z][a-z]+", label) and (
+                re.search(r"\b[A-Z][a-z]+[ \t]+$", value[:start]) or re.match(r"[ \t]+[A-Z][a-z]+\b", value[end:])
+            ):
+                continue
+            automatic.append((start, end))
+        return explicit + automatic
+
+    def _retry_argos(self, value, rules):
+        parts = _recovery_parts(value, rules["preserve"])
+        if len(parts) == 1 or len(parts) > 25:
+            return None
+        output = []
+        for index, part in enumerate(parts):
+            # Delimiter/placeholder entries were captured by the split. They
+            # carry no prose and must stay exact, even if the model drops them.
+            if index % 2 or not part.strip():
+                output.append(part)
+                continue
+            match = re.fullmatch(r"(\s*)(.*?)(\s*)", part, re.DOTALL)
+            leading, core, trailing = match.groups()
+            if not language_issue(core, self.target_lang, rules):
+                output.append(part)
+                continue
+            try:
+                glossary = rules[f"{LANGUAGES[self.source_lang]}-{LANGUAGES[self.target_lang]}"]
+                translated = glossary.get(core) or self._translator.translate(core)
+            except Exception:
+                return None
+            if _result_issue(core, translated, self.target_lang, {**rules, "_placeholders": []}) or _comparison_numbers(core) != _comparison_numbers(translated):
+                return None
+            output.append(leading + translated.strip() + trailing)
+        result = "".join(output)
+        return result if not _result_issue(value, result, self.target_lang, rules) and _comparison_numbers(value) == _comparison_numbers(result) else None
 
     def set_document_terms(self, terms):
         from src.document_terms import MAX_DOCUMENT_TERMS
@@ -323,7 +403,7 @@ class Translator:
     def trace_recoveries(self):
         return list(getattr(self, "_trace_recoveries", []))
 
-    def text(self, value: str, *, _protected_spans=()) -> str:
+    def text(self, value: str, *, _protected_spans=None) -> str:
         if not isinstance(value, str):
             raise TranslationError("Translation input must be text")
         # Whitespace, numeric values and standalone URLs are not prose.
@@ -332,8 +412,7 @@ class Translator:
         output = []
         rules = getattr(self, "_rules", None) or translation_rules()
         glossary = rules[f"{LANGUAGES[self.source_lang]}-{LANGUAGES[self.target_lang]}"]
-        terms = (*getattr(self, "_preserve_terms", ()), *getattr(self, "_document_terms", ()))
-        masked, mapping = mask_terms(value, terms, _protected_spans)
+        masked, mapping = mask_terms(value, extra_spans=self._protected_spans(value) if _protected_spans is None else _protected_spans)
         for chunk in _chunks(masked):
             match = re.fullmatch(r"(\s*)(.*?)(\s*)", chunk, re.DOTALL)
             leading, core, trailing = match.groups()
@@ -363,6 +442,14 @@ class Translator:
                     except Exception:
                         result = None
                 issue = _result_issue(core, result, self.target_lang, chunk_rules)
+                if not issue and engine == "argos" and getattr(self, "_argos_recovery", False) and _comparison_numbers(core) != _comparison_numbers(result):
+                    issue = "numeric facts changed in translation"
+                if issue and getattr(self, "_argos_recovery", False) and self._translator is not None:
+                    recovered = self._retry_argos(core, chunk_rules)
+                    if recovered is not None:
+                        result, engine, issue = recovered, "argos", None
+                        if len(self._trace_recoveries) < 256:
+                            self._trace_recoveries.append({"code": "argos_clause_recovery", "engine": "argos"})
                 if issue:
                     fallback = getattr(self, "_fallback", None)
                     if fallback is None:
@@ -383,6 +470,8 @@ class Translator:
                         self._trace_recoveries.extend(attempts[:max(0, 256 - len(self._trace_recoveries))])
                     engine = "local_model"
                     issue = _result_issue(core, result, self.target_lang, chunk_rules)
+                    if not issue and getattr(self, "_argos_recovery", False) and _comparison_numbers(core) != _comparison_numbers(result):
+                        issue = "numeric facts changed in translation"
                     if issue:
                         raise TranslationError(f"Fallback returned invalid target-language text ({issue}); no bilingual package was published.")
                 if len(self._cache) >= 4096:
@@ -407,8 +496,7 @@ class Translator:
 
     def html(self, value: str) -> str:
         soup = BeautifulSoup(value, "html.parser")
-        terms = (*getattr(self, "_preserve_terms", ()), *getattr(self, "_document_terms", ()))
-        protected_spans = html_name_spans(soup, terms)
+        protected_spans = html_name_spans(soup, (), find_spans=self._protected_spans)
         for index, node in enumerate(list(soup.find_all(string=True)), 1):
             if not isinstance(node, NavigableString) or isinstance(node, Comment):
                 continue
@@ -416,7 +504,7 @@ class Translator:
                 continue
             try:
                 spans = protected_spans.get(id(node), ())
-                translated = self.text(str(node), _protected_spans=spans) if spans else self.text(str(node))
+                translated = self.text(str(node), _protected_spans=spans)
                 node.replace_with(translated)
             except TranslationError as exc:
                 raise exc.with_context(f"Answer text node {index}") from exc

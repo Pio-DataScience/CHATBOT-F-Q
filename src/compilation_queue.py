@@ -1,0 +1,140 @@
+"""Durable local submission queue for autonomous bilingual compilation."""
+
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
+
+import requests
+
+from src.results.compilation import JOB_ID, validate_snapshot, write_snapshot
+from src.results.publisher import publish_bundle
+
+logger = logging.getLogger(__name__)
+
+
+def queue_path(path):
+    """Keep nested checkpoint/export paths usable on Windows without a policy change."""
+    path = Path(path).absolute()
+    if os.name != "nt" or str(path).startswith("\\\\?\\"):
+        return path
+    value = str(path)
+    return Path("\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value)
+
+
+def post_snapshot(url, token, snapshot, *, timeout=(3, 15)):
+    if not token:
+        return False
+    try:
+        response = requests.post(f"{url}/api/v1/jobs/{snapshot['job_id']}/compilation",
+                                 data=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, timeout=timeout)
+        return response.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+class CompilationWorker:
+    def __init__(self, project_root, service_url, token):
+        self.root = Path(project_root)
+        self.queue = self.root / "output" / "compilations"
+        self.url, self.token = service_url, token
+        self.stop = Event()
+        self.thread = Thread(target=self._loop, name="bilingual-compilation", daemon=True)
+
+    def _loop(self):
+        self.queue.mkdir(parents=True, exist_ok=True)
+        # Hold a separate SQLite writer lock for this worker's lifetime. It is
+        # released on shutdown/crash; submissions only touch job directories.
+        while not self.stop.is_set():
+            try:
+                with closing(sqlite3.connect(self.queue / "worker.sqlite", timeout=0.5)) as lock:
+                    lock.execute("BEGIN EXCLUSIVE")
+                    self._consume()
+            except sqlite3.OperationalError:
+                self.stop.wait(2)
+
+    def _consume(self):
+        while not self.stop.is_set():
+            for request_path in sorted(self.queue.glob("*/request.json")):
+                if self.stop.is_set():
+                    return
+                if not JOB_ID.fullmatch(request_path.parent.name):
+                    continue
+                try:
+                    self.run_job(request_path.parent)
+                except Exception:
+                    logger.exception("Autonomous job %s could not advance; retained on disk", request_path.parent.name)
+            self.stop.wait(5)
+
+    def run_job(self, directory):
+        directory = queue_path(directory)
+        job_id = directory.name
+        request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
+        outcome = directory / "outcome.json"
+
+        def status(state, message, **extra):
+            return {"job_id": job_id, "filename": request["filename"], "status": state, "message": message, **extra}
+
+        if not outcome.exists():
+            # An unfinished run, not a finished outcome, can be restarted.
+            # Use a fresh per-attempt directory so even an orphaned subprocess
+            # after a forced shutdown cannot overwrite the new run's outputs.
+            from uuid import uuid4
+            attempt = directory / f"attempt-{uuid4().hex}"
+            work, jobs = attempt / "work", attempt / "jobs"
+            bundle = jobs / f"{job_id}.zip"
+            command = request["command"]
+            command[command.index("--out") + 1] = str(work)
+            command[command.index("--jobs-dir") + 1] = str(jobs)
+            command.extend(["--section-checkpoints", str(directory / "accepted-sections")])
+            post_snapshot(self.url, self.token, status("processing", "Processing sections and validating translations."), timeout=(2, 3))
+            with subprocess.Popen(command, cwd=self.root) as process:
+                started = monotonic()
+                while process.poll() is None:
+                    if self.stop.wait(5):
+                        process.kill()
+                        return
+                    if monotonic() - started >= 3600:
+                        process.kill()
+                        process.wait()
+                        break
+                    report_path = work / "processing_report.json"
+                    if report_path.is_file():
+                        try:
+                            report = json.loads(report_path.read_text(encoding="utf-8"))
+                            rows = report["sections"]
+                        except (OSError, ValueError, KeyError):
+                            continue  # The compiler may be replacing the checkpoint.
+                        post_snapshot(self.url, self.token, status("processing", "Processing sections and validating translations.",
+                                      progress={"processed": sum(s["status"] != "pending" for s in rows), "total": len(rows)}), timeout=(2, 3))
+            preview = work / "portal-preview.json"
+            if process.returncode == 0 and bundle.is_file():
+                write_snapshot(outcome, {"bundle": str(bundle)})
+            elif preview.is_file():
+                snapshot = validate_snapshot(json.loads(preview.read_text(encoding="utf-8")), job_id)
+                write_snapshot(outcome, snapshot)
+            else:
+                write_snapshot(outcome, status("failed", "The compiler could not prepare a result. Check the compiler logs for this job ID."))
+            # Sources needed only until the compiler has a durable outcome.
+            shutil.rmtree(directory / "inputs", ignore_errors=True)
+
+        value = json.loads(outcome.read_text(encoding="utf-8"))
+        if "bundle" in value:
+            if not self.token:
+                return
+            post_snapshot(self.url, self.token, status("publishing", "Validation passed. Uploading the complete package."))
+            try:
+                publish_bundle(Path(value["bundle"]), self.url, self.token, timeout=(3, 120))
+            except Exception:
+                logger.warning("Complete package %s retained for publication retry", job_id)
+                return
+        elif not post_snapshot(self.url, self.token, value):
+            return
+        shutil.rmtree(directory)

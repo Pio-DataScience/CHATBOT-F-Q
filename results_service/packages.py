@@ -815,6 +815,7 @@ def import_package(
                 if artifact["path"] == package.complete_path:
                     complete_id = artifact_cursor.lastrowid
             connection.execute("UPDATE jobs SET complete_artifact_id = ? WHERE job_id = ?", (complete_id, package.job_id))
+            connection.execute("DELETE FROM compilation_snapshots WHERE job_id = ?", (package.job_id,))
             db.audit(connection, "job.import", actor_type=actor_type, actor_id=actor_id, job_id=package.job_id, remote_ip=remote_ip)
             connection.commit()
     except Exception:

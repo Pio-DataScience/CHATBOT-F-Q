@@ -4,6 +4,10 @@ import re
 import logging
 import unicodedata
 
+from src.llm.progress import QuestionProgress
+
+logger = logging.getLogger(__name__)
+
 
 def native_question_issue(value, lang, source):
     own_script, other_script = ("ARABIC", "LATIN") if lang == 1 else ("LATIN", "ARABIC")
@@ -27,7 +31,7 @@ def native_question_issue(value, lang, source):
     return None
 
 
-def generate_native_questions(items, client, *, qmin, qmax, max_words, source_lang, preserve_terms=(), strict=False):
+def generate_native_questions(items, client, *, qmin, qmax, max_words, source_lang, preserve_terms=(), strict=False, on_result=None):
     """Recover only failed questions, preserving accepted alternatives per item."""
     from src.faq.questions import extract_answer_html, html_to_compact_text
     from src.llm.prompts import build_question_messages
@@ -35,7 +39,10 @@ def generate_native_questions(items, client, *, qmin, qmax, max_words, source_la
     from src.processing_errors import failure_code
 
     rows = []
+    progress = QuestionProgress(logger, len(items), client, source_lang=source_lang, mode="hybrid/native")
+    logger.info("Parameters: qmin=%d, qmax=%d, max_words=%d | Validation attempts per item: up to 3", qmin, qmax, max_words)
     for item in items:
+        progress.start_item(item["slug"])
         source = html_to_compact_text(extract_answer_html(item["fragment_html"]), max_chars=18000)
         messages = build_question_messages(item["heading"], source, qmin, qmax, max_words,
                                           source_lang=source_lang, preserve_terms=preserve_terms, native_source=True)
@@ -44,6 +51,7 @@ def generate_native_questions(items, client, *, qmin, qmax, max_words, source_la
         for attempt in range(1, 4):
             code = "insufficient_questions"
             try:
+                progress.model_call(attempt, 3, budget)
                 content = client.chat(messages, max_tokens=budget)
                 data = parse_json_content(content)
                 if not isinstance(data, dict) or set(data) != {"alternatives"} or not isinstance(data["alternatives"], list) or any(not isinstance(q, str) for q in data["alternatives"]):
@@ -67,7 +75,8 @@ def generate_native_questions(items, client, *, qmin, qmax, max_words, source_la
                 # Store categories, not raw server errors/document/model text.
                 code = failure_code(exc)
             attempts.append({"attempt": attempt, "code": code, "max_tokens": budget})
-            logging.getLogger(__name__).warning("Question section %s attempt %d failed: %s", item["slug"], attempt, code)
+            logger.warning("Question section %s attempt %d/3 failed: %s | Accepted alternatives: %d/%d",
+                           item["slug"], attempt, code, len(alternatives), qmin)
             if code == "model_truncated":
                 budget = min(8192, budget * 2)
             if code in {"model_unreachable", "model_http_error", "model_timeout"}:
@@ -83,9 +92,16 @@ def generate_native_questions(items, client, *, qmin, qmax, max_words, source_la
         complete = len(alternatives) >= qmin
         diagnostic = {"status": "complete" if complete else "failed", "attempts": attempts,
                       "code": "accepted" if complete else attempts[-1]["code"]}
-        logging.getLogger(__name__).info("Question section %s: %s (%d attempt(s))", item["slug"], diagnostic["status"], len(attempts))
+        logger.info("Question section %s: %s (%d attempt(s)) | Alternatives: %d",
+                    item["slug"], diagnostic["status"], len(attempts), len(alternatives))
+        progress.record(complete, attempts=len(attempts))
         if strict and not complete:
+            progress.finish(stopped=True)
             raise ValueError(f"Requested question generation failed ({diagnostic['code']}); retry required")
-        rows.append({"slug": item["slug"], "heading": item["heading"], "level": item["level"],
-                     "alternatives": alternatives, "diagnostics": diagnostic})
+        row = {"slug": item["slug"], "heading": item["heading"], "level": item["level"],
+               "alternatives": alternatives, "diagnostics": diagnostic}
+        rows.append(row)
+        if on_result:
+            on_result(row)
+    progress.finish()
     return rows

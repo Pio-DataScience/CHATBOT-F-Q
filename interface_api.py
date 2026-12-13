@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import zipfile
 from datetime import datetime
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -38,6 +40,8 @@ from src.results.publisher import (
     spool_bundle,
 )
 from src.results.pio import pio_options
+from src.compilation_queue import CompilationWorker, post_snapshot, queue_path
+from src.results.compilation import write_snapshot
 from src.translation import check_translation_ready, translation_status, TranslationError
 from src.results.metadata import metadata_path, read_bundle_metadata, write_bundle_metadata
 from src.results.report import MAX_REPORT_BYTES, report_path, write_json
@@ -60,7 +64,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="FAQ Compilation API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app):
+    worker = CompilationWorker(PROJECT_ROOT, RESULTS_SERVICE_URL, RESULTS_PUBLISH_TOKEN)
+    worker.thread.start()
+    try:
+        yield
+    finally:
+        worker.stop.set()
+        await run_in_threadpool(worker.thread.join, 20)
+
+
+app = FastAPI(title="FAQ Compilation API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -262,6 +277,7 @@ async def compile_document(
     english_file: UploadFile | None = File(default=None),
     arabic_file: UploadFile | None = File(default=None),
     processing_mode: str = Form(default="single"),
+    background: bool = Form(default=False),
     alignment_review: str = Form(default=""),
     hybrid_document_hashes: str = Form(default="{}"),
     product: str = Form(...),
@@ -296,6 +312,8 @@ async def compile_document(
     job_dir = None
     bundle_path = None
     artifacts_secured = False
+    queued_dir = None
+    queued = False
     uploads = [u for u in (file, english_file, arabic_file) if u is not None]
     hybrid = processing_mode == "hybrid"
     try:
@@ -339,6 +357,8 @@ async def compile_document(
             raise HTTPException(status_code=400, detail="output_format must be v2 or pio")
         if translate and output_format != "pio":
             raise HTTPException(status_code=400, detail="Translation is supported only for PIO packages")
+        if background and not (hybrid or translate):
+            raise HTTPException(status_code=400, detail="Background compilation currently supports bilingual PIO jobs")
         if translation_fallback not in {"none", "lmstudio"} or (translation_fallback != "none" and not (translate or hybrid)):
             raise HTTPException(status_code=400, detail="translation_fallback must be none, or lmstudio with translate=true")
         try:
@@ -364,14 +384,19 @@ async def compile_document(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             image_mode = "assets"
-        if translate and not hybrid:
+        if translate and not hybrid and not background:
             try:
                 check_translation_ready(lang)
             except TranslationError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         job_id = uuid.uuid4().hex
-        temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
+        if background:
+            queued_dir = queue_path(PROJECT_ROOT / "output" / "compilations" / job_id)
+            temp_dir = queued_dir / "inputs"
+            temp_dir.mkdir(parents=True, exist_ok=False)
+        else:
+            temp_dir = Path(tempfile.mkdtemp(prefix=f"faq-{job_id}-"))
         reviewed = None
         if hybrid:
             hybrid_paths, source_hashes = await _save_hybrid_inputs(english_file, arabic_file, temp_dir)
@@ -399,6 +424,14 @@ async def compile_document(
                 validate_terms_in_text(approved_terms, "\n".join(document_text(p) for p in hybrid_paths.values()) if hybrid else document_text(source_path))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if background:
+            for original in (hybrid_paths.values() if hybrid else (source_path,)):
+                try:
+                    with zipfile.ZipFile(original) as archive:
+                        archive.getinfo("[Content_Types].xml")
+                        archive.getinfo("word/document.xml")
+                except (zipfile.BadZipFile, KeyError) as exc:
+                    raise HTTPException(status_code=400, detail="Upload is not a supported Word DOCX document") from exc
         logger.info("Received DOCX for job %s (%d bytes)", job_id, size)
 
         work_dir = PROJECT_ROOT / "output" / "work" / job_id
@@ -450,6 +483,11 @@ async def compile_document(
                 alignment_file = temp_dir / "alignment-review.json"
                 alignment_file.write_text(json.dumps(reviewed), encoding="utf-8")
                 command.extend(["--alignment-file", str(alignment_file)])
+        elif translate and background:
+            # The union compiler handles a single original as well, keeping
+            # the same source language and explicit name approvals.
+            command.extend(["--processing-mode", "hybrid", "--translation-fallback", translation_fallback,
+                            "--english-in" if lang == 2 else "--arabic-in", str(source_path)])
         elif translate:
             command.append("--translate")
             command.extend(["--translation-fallback", translation_fallback])
@@ -470,6 +508,18 @@ async def compile_document(
                 ("--intent-status", options["intent_status"]),
             ):
                 command.extend([flag, str(value)])
+
+        if background:
+            if len(safe_filename) > 255:
+                raise HTTPException(status_code=400, detail="Document filename is too long")
+            command.append("--portal-preview")
+            snapshot = {"job_id": job_id, "filename": safe_filename, "status": "queued", "message": "Compilation is queued."}
+            write_snapshot(queued_dir / "request.json", {"command": command, "filename": safe_filename})
+            queued = True
+            # The request is committed even if the portal is temporarily offline.
+            await run_in_threadpool(post_snapshot, RESULTS_SERVICE_URL, RESULTS_PUBLISH_TOKEN, snapshot, timeout=(2, 3))
+            return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued",
+                                "portal_url": f"{RESULTS_PUBLIC_URL}/results/{job_id}"})
 
         logger.info("Starting compilation for job %s", job_id)
         result = subprocess.run(command, cwd=PROJECT_ROOT, timeout=3600)
@@ -579,7 +629,9 @@ async def compile_document(
                 await upload.close()
         except Exception as exc:
             logger.warning("Could not close uploaded file: %s", exc)
-        if temp_dir is not None:
+        if queued_dir is not None and not queued:
+            shutil.rmtree(queued_dir, ignore_errors=True)
+        elif temp_dir is not None and not queued:
             shutil.rmtree(temp_dir, ignore_errors=True)
         if work_dir is not None:
             shutil.rmtree(work_dir, ignore_errors=True)

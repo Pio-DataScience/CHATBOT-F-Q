@@ -251,7 +251,7 @@ def test_migrates_existing_v1_catalog_in_place(tmp_path: Path):
         assert row["product"] is None
         assert row["answers_count"] is None
         assert row["compilation_metadata_json"] == "{}"
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         indexes = {item[1] for item in connection.execute("PRAGMA index_list(jobs)")}
         assert "jobs_product_dimensions_idx" in indexes
 
@@ -582,10 +582,14 @@ def test_hybrid_report_is_authenticated_bound_and_visible_per_intent(service, tm
     bundle = result["bundle"]
     metadata = read_bundle_metadata(bundle)
     headers = {"Authorization": "Bearer publish-secret", "Content-Type": "application/zip", METADATA_HEADER: json.dumps(metadata)}
+    status_endpoint = f"/api/v1/jobs/{bundle.stem}/compilation"
+    status = {"job_id": bundle.stem, "filename": "manual.docx", "status": "publishing", "message": "Uploading package"}
+    assert client.post(status_endpoint, json=status, headers={"Authorization": "Bearer publish-secret"}).status_code == 200
     imported = client.post('/api/v1/jobs/import', content=bundle.read_bytes(), headers=headers)
     assert imported.status_code == 201, imported.text
     job_id = bundle.stem
     read_headers = {"Authorization": "Bearer read-secret"}
+    assert client.get(status_endpoint, headers=read_headers).json()["status"] == "published"
     job = client.get(f'/api/v1/jobs/{job_id}', headers=read_headers).json()
     assert job['source_languages'] == [1, 2] and job['language'] == 'bilingual'
     assert job['processing_report_status'] == 'pending'
@@ -605,6 +609,41 @@ def test_hybrid_report_is_authenticated_bound_and_visible_per_intent(service, tm
     assert 'original source' in page and 'Download source/translation processing report' in page
     with app.state.db.connect() as connection:
         assert connection.execute('SELECT COUNT(*) FROM processing_reports WHERE job_id = ?', (job_id,)).fetchone()[0] == 1
+
+
+def test_compilation_preview_is_authenticated_retains_accepted_content_and_has_no_zip(service, tmp_path):
+    from hybrid_helpers import compile_fixture, fake_translator
+    from src.translation import TranslationError
+    client, _, storage, _ = service
+    def model(lang):
+        if lang == 2:
+            raise TranslationError("Model unavailable")
+        return fake_translator(lang)
+    result, _ = compile_fixture(tmp_path, extra=True, translator_factory=model, portal_preview=True)
+    assert not result["success"]
+    snapshot = json.loads((tmp_path / "work" / "portal-preview.json").read_text(encoding="utf-8"))
+    job_id = snapshot["job_id"]
+    endpoint = f"/api/v1/jobs/{job_id}/compilation"
+    publisher = {"Authorization": "Bearer publish-secret"}
+    reader = {"Authorization": "Bearer read-secret"}
+    queued = {"job_id": job_id, "status": "queued", "filename": "manual.docx", "message": "Queued"}
+    assert client.get(endpoint).status_code == 401
+    assert client.post(endpoint, headers=reader, json=queued).status_code == 401
+    assert client.post(endpoint, headers=publisher, json=queued).status_code == 200
+    assert client.get(endpoint, headers=reader).json()["status"] == "queued"
+    _login(client, "reader", "reader password long")
+    assert "refreshes automatically" in client.get(f"/results/{job_id}").text
+    broken = json.loads(json.dumps(snapshot))
+    failed = next(i for i, s in enumerate(broken["report"]["sections"]) if s["status"] == "failed")
+    broken["rows"][failed]["answers"]["1"] = "Unvalidated answer"
+    assert client.post(endpoint, headers=publisher, json=broken).status_code == 400
+    assert client.post(endpoint, headers=publisher, json=snapshot).status_code == 200
+    assert client.post(endpoint, headers=publisher, json=queued).status_code == 200
+    assert client.get(endpoint, headers=reader).json() == snapshot
+    page = client.get(f"/results/{job_id}").text
+    assert "Translation unavailable" in page and "An English-only operation" in page and "machine-translated" in page
+    assert "Download complete ZIP" not in page and not (storage / "bundles" / f"{job_id}.zip").exists()
+    assert client.get(f"/api/v1/jobs/{job_id}/bundle", headers=reader).status_code == 404
 
 
 @pytest.mark.parametrize("change", [

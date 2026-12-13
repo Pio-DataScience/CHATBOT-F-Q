@@ -64,11 +64,12 @@ async def _urlencoded_form(request: Request, maximum: int = 16 * 1024) -> dict[s
     return {key: values[-1] for key, values in parsed.items() if values}
 
 
-def _page(title: str, body: str) -> HTMLResponse:
+def _page(title: str, body: str, *, refresh: bool = False) -> HTMLResponse:
     safe_title = html.escape(title)
     return HTMLResponse(
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        + ("<meta http-equiv='refresh' content='10'>" if refresh else "") +
         f"<title>{safe_title}</title><style>"
         ":root{color-scheme:light;background:#f4f1e8;color:#17231e;font:16px/1.45 system-ui,sans-serif}"
         "body{margin:0}header,main{max-width:1100px;margin:auto;padding:1rem 1.25rem}header{display:flex;gap:1rem;align-items:center;justify-content:space-between;border-bottom:3px solid #274c3a}"
@@ -555,11 +556,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"{row['assets_count']} assets</td></tr>"
             for row in rows
         )
+        pending = ""
+        if not request.query_params:
+            with db.connect() as connection:
+                snapshots = connection.execute("SELECT job_id, status, filename FROM compilation_snapshots AS s WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE job_id = s.job_id) ORDER BY updated_at DESC LIMIT 50").fetchall()
+            if snapshots:
+                links = "".join(f"<li><a href='/results/{s['job_id']}'>{html.escape(s['filename'])}</a> — {html.escape(s['status'])}</li>" for s in snapshots)
+                pending = f"<h2>Compilation jobs</h2><ul>{links}</ul>"
         body = (
             _header(identity, identity.csrf_token or "") + "<main><h1>Available results</h1>"
             f"<form class='filters' method='get'>{fields}<button>Filter</button></form><p>{total} job(s)</p>"
             "<table><thead><tr><th>Job</th><th>Source</th><th>Created</th><th>Language</th><th>Product</th><th>Console</th><th>Counts</th></tr></thead>"
-            f"<tbody>{table_rows}</tbody></table></main>"
+            f"<tbody>{table_rows}</tbody></table>{pending}</main>"
         )
         return _page("Results", body)
 
@@ -570,7 +578,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return RedirectResponse("/login", 303)
         row = _job_row(db, job_id)
         if row is None:
-            raise HTTPException(404, "Job not found")
+            with db.connect() as connection:
+                stored = connection.execute("SELECT snapshot_json FROM compilation_snapshots WHERE job_id = ?", (job_id,)).fetchone()
+            if stored is None:
+                raise HTTPException(404, "Job not found")
+            snapshot = json.loads(stored["snapshot_json"])
+            status = snapshot["status"]
+            heading = {"partial": "Available content — bilingual package incomplete", "failed": "Compilation failed"}.get(status, "Compilation " + status)
+            body = _header(identity, identity.csrf_token or "") + f"<main><h1>{heading}</h1><p>{html.escape(snapshot['filename'])} — {html.escape(job_id)}</p><p>{html.escape(snapshot['message'])}</p>"
+            progress = snapshot.get("progress")
+            if progress:
+                body += f"<p>{progress['processed']} / {progress['total']} intents processed</p>"
+            refreshing = status in {"queued", "processing", "publishing"}
+            if refreshing:
+                body += "<p>This page refreshes automatically.</p>"
+            if status == "partial":
+                from src.results.report import answer_label
+                try:
+                    page = min(max(1, int(request.query_params.get("page", "1"))), (len(snapshot["rows"]) + 24) // 25)
+                except ValueError:
+                    page = 1
+                offset = (page - 1) * 25
+                body += f"<p><a href='/api/v1/jobs/{job_id}/compilation'>Download preview and diagnostics (JSON, not a PIO package)</a></p>"
+                for item, info in zip(snapshot["rows"][offset:offset + 25], snapshot["report"]["sections"][offset:offset + 25]):
+                    title = " / ".join(source["heading"] for source in info["sources"].values())
+                    body += f"<section class='card'><h3>{html.escape(title)}</h3>"
+                    for lang, label in (("1", "Arabic"), ("2", "English")):
+                        body += f"<h4>{label}</h4>"
+                        if lang not in item["answers"]:
+                            notice = "Translation unavailable" if lang not in info["sources"] else "Original answer unavailable"
+                            body += f"<p>{notice}</p>"
+                        else:
+                            body += f"<p><strong>{html.escape(answer_label(info['answers'][lang], lang))}</strong></p><p>{html.escape(item['answers'][lang])}</p>"
+                        phrases = [html.escape(p["text"]) for p in item["phrases"] if str(p["lang"]) == lang]
+                        if phrases:
+                            body += "<h5>Heading and questions</h5><ol><li>" + "</li><li>".join(phrases) + "</li></ol>"
+                    if info["errors"]:
+                        body += "<p>" + html.escape("; ".join(info["errors"])) + "</p>"
+                    body += "</section>"
+                if page > 1:
+                    body += f"<a href='?page={page - 1}'>Previous sections</a> "
+                if offset + 25 < len(snapshot["rows"]):
+                    body += f"<a href='?page={page + 1}'>Next sections</a>"
+            if status in {"failed", "partial"} and identity.role == "admin":
+                body += (f"<form method='post' action='/results/{job_id}/delete'>"
+                         f"<input type='hidden' name='csrf_token' value='{html.escape(identity.csrf_token or '', quote=True)}'>"
+                         "<button class='danger'>Delete compilation result</button></form>")
+            response = _page(job_id, body + "</main>", refresh=refreshing)
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
         artifacts = _artifacts(db, job_id)
         artifact_items = "".join(
             f"<li><a href='/results/{quote(job_id, safe='')}/artifacts/{item['id']}'>{html.escape(item['path'])}</a> "
@@ -662,7 +718,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         form = await _urlencoded_form(request)
         _require_csrf(identity, form.get("csrf_token"))
         if not delete_job(db, settings, job_id, identity.id, _client_ip(request)):
-            raise HTTPException(404, "Job not found")
+            with db.connect() as connection:
+                if not connection.execute("DELETE FROM compilation_snapshots WHERE job_id = ? AND status IN ('partial', 'failed')", (job_id,)).rowcount:
+                    raise HTTPException(404, "Job not found")
+                db.audit(connection, "compilation.delete", actor_type="user", actor_id=identity.id, job_id=job_id)
+                connection.commit()
+        else:
+            with db.connect() as connection:
+                connection.execute("DELETE FROM compilation_snapshots WHERE job_id = ?", (job_id,))
+                connection.commit()
         return RedirectResponse("/results", 303)
 
     def artifact_response(job_id: str, artifact_id: int) -> FileResponse:
@@ -791,6 +855,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 available = connection.execute("SELECT 1 FROM processing_reports WHERE job_id = ?", (job_id,)).fetchone()
             value["processing_report_status"] = "available" if available else "pending"
         return value
+
+    @app.post("/api/v1/jobs/{job_id}/compilation")
+    async def publish_compilation(job_id: str, request: Request):
+        from src.results.compilation import MAX_SNAPSHOT_BYTES, validate_snapshot
+        identity = _require_api(request, db, "publish")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_SNAPSHOT_BYTES:
+                raise HTTPException(413, "Compilation snapshot exceeds size limit")
+            body.extend(chunk)
+        try:
+            snapshot = validate_snapshot(json.loads(body), job_id)
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise HTTPException(400, "Invalid compilation snapshot") from exc
+        state = snapshot["status"]
+        with db.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            old = connection.execute("SELECT status FROM compilation_snapshots WHERE job_id = ?", (job_id,)).fetchone()
+            already_imported = connection.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not already_imported and (not old or (old["status"] not in {"partial", "failed"} and state != "queued")):
+                connection.execute("INSERT INTO compilation_snapshots VALUES (?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at",
+                                   (job_id, state, snapshot["filename"], json.dumps(snapshot, ensure_ascii=False), utc_now()))
+                if not old or old["status"] != state:
+                    db.audit(connection, "compilation." + state, actor_type="token", actor_id=identity.id, job_id=job_id)
+            connection.commit()
+        return {"job_id": job_id}
+
+    @app.get("/api/v1/jobs/{job_id}/compilation")
+    async def get_compilation(job_id: str, request: Request):
+        from fastapi.responses import Response
+        _require_api(request, db, "read", allow_session=True)
+        if _job_row(db, job_id) is not None:
+            return {"job_id": job_id, "status": "published"}
+        with db.connect() as connection:
+            row = connection.execute("SELECT status, snapshot_json FROM compilation_snapshots WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Compilation not yet available")
+        headers = {"Cache-Control": "no-store"}
+        if row["status"] == "partial":
+            headers["Content-Disposition"] = f'attachment; filename="{job_id}.preview.json"'
+        return Response(content=row["snapshot_json"], media_type="application/json", headers=headers)
 
     @app.post("/api/v1/jobs/{job_id}/processing-report")
     async def publish_processing_report(job_id: str, request: Request):

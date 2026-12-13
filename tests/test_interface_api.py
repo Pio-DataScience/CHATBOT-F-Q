@@ -134,6 +134,76 @@ FORM = {
 }
 
 
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_background_submission_accepts_valid_upload_without_waiting_or_checking_argos(tmp_path, monkeypatch, hybrid):
+    from hybrid_helpers import write_docx
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    source = write_docx(tmp_path / "manual.docx", [(1, "Example", "Original answer")])
+    form = FORM | {"background": "true", "translate": str(not hybrid).lower(), "processing_mode": "hybrid" if hybrid else "single",
+                   "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+    slot = "english_file" if hybrid else "file"
+    with patch("interface_api.post_snapshot", return_value=False), patch("interface_api.check_translation_ready") as ready, patch("interface_api.subprocess.run") as run:
+        response = TestClient(interface_api.app).post("/compile", data=form, files={slot: (source.name, source.read_bytes())})
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    assert response.json()["portal_url"].endswith(f"/results/{job_id}")
+    directory = tmp_path / "output" / "compilations" / job_id
+    job = json.loads((directory / "request.json").read_text(encoding="utf-8"))
+    assert "--portal-preview" in job["command"] and "--english-in" in job["command"]
+    assert next((directory / "inputs").rglob("*.docx")).read_bytes() == source.read_bytes()
+    ready.assert_not_called()
+    run.assert_not_called()
+    invalid = TestClient(interface_api.app).post("/compile", data=form, files={slot: ("invalid.docx", b"not zip")})
+    assert invalid.status_code == 400
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_background_worker_retries_publication_without_recompiling(tmp_path, monkeypatch, fail):
+    from src.compilation_queue import CompilationWorker
+    from hybrid_helpers import write_docx, fake_translator
+    from main import main
+    monkeypatch.setattr(interface_api, "PROJECT_ROOT", tmp_path)
+    source = write_docx(tmp_path / "manual.docx", [(1, "Example", "Original answer")])
+    form = FORM | {"background": "true", "processing_mode": "hybrid", "output_format": "pio", "created_by": "Author", "country_code": "400", "inst_code": "1", "bank_map_code": "CAP"}
+    with patch("interface_api.post_snapshot", return_value=False):
+        response = TestClient(interface_api.app).post("/compile", data=form, files={"english_file": (source.name, source.read_bytes())})
+    assert response.status_code == 202
+    directory = tmp_path / "output" / "compilations" / response.json()["job_id"]
+    worker = CompilationWorker(tmp_path, "http://results.test", "test-token")
+
+    def model(lang, **kwargs):
+        if fail:
+            raise TranslationError("Model unavailable")
+        return fake_translator(lang)
+
+    class Process:
+        def __init__(self, command, **kwargs):
+            with patch("main.validate_selection", return_value={"console": {}}), patch("src.faq.hybrid.Translator", side_effect=model):
+                self.returncode = main(command[2:])
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def poll(self):
+            return self.returncode
+
+    from src.results.publisher import PublicationError
+    publish_results = [PublicationError("offline"), {}] if not fail else None
+    with patch("src.compilation_queue.subprocess.Popen", side_effect=Process) as run, patch("src.compilation_queue.publish_bundle", side_effect=publish_results) as publish, patch("src.compilation_queue.post_snapshot", side_effect=[True, False, True] if fail else None) as post:
+        worker.run_job(directory)
+        outcome = json.loads((directory / "outcome.json").read_text(encoding="utf-8"))
+        if fail:
+            assert outcome["status"] == "partial"
+            assert outcome["rows"][0]["answers"] == {"2": "Original answer"}
+            assert not list(directory.rglob("*.zip"))
+        else:
+            assert Path(outcome["bundle"]).is_file()
+        worker.run_job(directory)
+        assert run.call_count == 1
+        assert publish.call_count == (0 if fail else 2)
+    assert not directory.exists()
+
+
 @pytest.fixture(autouse=True)
 def oracle_product_options(monkeypatch):
     bankbi_consoles = [

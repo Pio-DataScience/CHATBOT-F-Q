@@ -1,6 +1,9 @@
 """Union-of-sources bilingual compilation with translation only for gaps."""
 
 import copy
+import hashlib
+import json
+import logging
 import re
 import shutil
 import uuid
@@ -14,17 +17,20 @@ from src.faq.documents import extract_document
 from src.faq.questions import generate_questions_for_items
 from src.llm.client import LMClient
 from src.results.exporter import _extract_answer_html, create_job_bundle
+from src.results.compilation import preview_rows, validate_snapshot, write_snapshot
 from src.results.metadata import bundle_sha256, metadata_path, write_hybrid_metadata
 from src.results.pio import publish_pio_intents
 from src.results.report import REPORT_FORMAT, report_path, validate_report, write_json
 from src.terminology import html_text, validate_terms, validate_terms_in_text
 from src.translation import LocalModelFallback, Translator, TranslationError, add_translations
 
+logger = logging.getLogger(__name__)
+
 
 def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subconsole,
                    gen_questions=False, lm_base="http://localhost:1234/v1", lm_model="",
                    qmin=3, qmax=8, q_max_words=12, translation_fallback="none",
-                   preserve_terms=(), alignment=None, translator_factory=None):
+                   preserve_terms=(), alignment=None, translator_factory=None, portal_preview=False, checkpoint_dir=None):
     work_dir, job_dir = Path(work_dir), Path(job_dir)
     if not re.fullmatch(r"[0-9a-f]{32}", job_id) or job_dir.name != job_id or job_dir.exists() or any(
         job_dir.with_suffix(suffix).exists() for suffix in (".zip", ".metadata.json", ".processing.json")
@@ -37,6 +43,34 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
     document_terms = build_document_terms(documents)
     matches = validate_alignment(alignment, documents) if alignment is not None else automatic_matches(documents)
     units = build_units(documents, matches)
+    checkpoint = None
+    if checkpoint_dir:
+        identity = ["hybrid-checkpoint/1", job_id, [(d["lang"], d["sha256"]) for d in documents], matches,
+                    options, console, subconsole, gen_questions, lm_base, lm_model, qmin, qmax, q_max_words,
+                    translation_fallback, approved_terms, document_terms]
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        checkpoint = Path(checkpoint_dir) / digest
+        checkpoint.mkdir(parents=True, exist_ok=True)
+
+    def load_accepted(key):
+        if checkpoint:
+            try:
+                return json.loads((checkpoint / f"{key}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def save_accepted(key, value):
+        if checkpoint:
+            write_snapshot(checkpoint / f"{key}.json", value)
+    source_count = sum(len(d["sections"]) for d in documents)
+    eligible = {d["lang"]: sum(not s["empty"] for s in d["sections"]) for d in documents}
+    initial_questions = sum(eligible.values()) if gen_questions else 0
+    logger.info("HYBRID PROCESSING PLAN | Job: %s | Source sections: %d | Matched pairs: %d | Unmatched: %d | Intents: %d",
+                job_id, source_count, len(matches), len(units) - len(matches), len(units))
+    logger.info("Initial question model calls planned: %d | Arabic eligible sections: %d | English eligible sections: %d | Enabled: %s",
+                initial_questions, eligible.get(1, 0), eligible.get(2, 0), gen_questions)
+    logger.info("Translation units planned: %d; exact local-model request count depends on Argos, caching and retries.", len(units) - len(matches))
     report = {
         "format": REPORT_FORMAT, "job_id": job_id, "bundle_sha256": None, "status": "processing",
         "mode": "hybrid", "documents": [{k: d[k] for k in ("lang", "filename", "sha256", "extraction")} | {
@@ -59,8 +93,10 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                 warnings.append(f"Language {lang}: empty source/container heading; no answer text was invented")
             if lang == "1" and not any("\u0600" <= c <= "\u06ff" for c in source["heading"]):
                 warnings.append("Arabic document contains an English-only heading; original source retained")
+        identity = ",".join(s["id"] for s in unit["sources"].values())
         report["sections"].append({
-            "intent_key": uuid.uuid4().hex, "status": "pending", "alignment": unit["alignment"],
+            "intent_key": uuid.uuid5(uuid.UUID(job_id), identity).hex if checkpoint else uuid.uuid4().hex,
+            "status": "pending", "alignment": unit["alignment"],
             "sources": {lang: {k: s[k] for k in ("id", "number", "heading", "level")} for lang, s in unit["sources"].items()},
             "answers": answers, "warnings": warnings, "errors": [], "diagnostics": [],
         })
@@ -69,12 +105,33 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
     question_rows, question_diagnostics = {}, {}
     if gen_questions:
         client = LMClient(base_url=lm_base, model=lm_model)
-        for doc in documents:
+        question_success = question_failed = 0
+        for document_index, doc in enumerate(documents, 1):
             nonempty = [s for s in doc["sections"] if not s["empty"]]
-            rows = generate_questions_for_items(nonempty, client, qmin=qmin, qmax=qmax, max_words=q_max_words,
-                                               source_lang=doc["lang"], strict=False, preserve_terms=approved_terms, native_source=True)
-            question_rows.update({s["id"]: row["alternatives"] for s, row in zip(nonempty, rows)})
-            question_diagnostics.update({s["id"]: row.get("diagnostics", {}) for s, row in zip(nonempty, rows)})
+            logger.info("Hybrid question batch %d/%d | Language: %s | Eligible: %d | Empty/container sections skipped: %d",
+                        document_index, len(documents), "Arabic" if doc["lang"] == 1 else "English", len(nonempty), len(doc["sections"]) - len(nonempty))
+            def collect_question(row):
+                if len(row["alternatives"]) >= qmin:
+                    save_accepted("q-" + row["slug"].replace(":", "-"), row)
+            restored, remaining = [], []
+            for section in nonempty:
+                saved = load_accepted("q-" + section["id"].replace(":", "-"))
+                if saved:
+                    restored.append(saved)
+                else:
+                    remaining.append(section)
+            if restored:
+                logger.info("Reusing %d validated question section(s) from this job", len(restored))
+            rows = restored + generate_questions_for_items(remaining, client, qmin=qmin, qmax=qmax, max_words=q_max_words,
+                                                          source_lang=doc["lang"], strict=False, preserve_terms=approved_terms,
+                                                          native_source=True, on_result=collect_question if checkpoint else None)
+            question_rows.update({row["slug"]: row["alternatives"] for row in rows})
+            question_diagnostics.update({row["slug"]: row.get("diagnostics", {}) for row in rows})
+            question_success += sum(len(row["alternatives"]) >= qmin for row in rows)
+            question_failed += sum(len(row["alternatives"]) < qmin for row in rows)
+            processed = question_success + question_failed
+            logger.info("Hybrid question totals | Processed: %d/%d | Success: %d | Failed: %d | Rate: %.1f%%",
+                        processed, initial_questions, question_success, question_failed, question_success / processed * 100 if processed else 0)
     write_json(work_dir / "hybrid_questions.json", question_rows)
     translators, translator_errors = {}, {}
 
@@ -96,7 +153,9 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
         return translators[lang]
 
     intents, assets, asset_names = [], {}, {}
-    for unit, row in zip(units, report["sections"]):
+    failed_so_far = 0
+    for unit_index, (unit, row) in enumerate(zip(units, report["sections"]), 1):
+        logger.info("Processing hybrid intent %d/%d | Key: %s | Alignment: %s", unit_index, len(units), row["intent_key"], row["alignment"])
         native_answers, phrases = {}, []
         for lang, source in unit["sources"].items():
             alternatives = question_rows.get(source["id"], [])
@@ -128,19 +187,30 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                   "sub_console_code": subconsole, "phrases": phrases, "answers": native_answers}
         if len(unit["sources"]) == 1 and len(native_answers) == 1:
             target = str(3 - source_lang)
+            cache_key = "t-" + row["intent_key"]
+            fingerprint = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest() if checkpoint else None
             try:
-                tr = get_translator(source_lang)
-                if hasattr(tr, "reset_trace"):
-                    tr.reset_trace()
-                candidate = copy.deepcopy(intent)
-                add_translations([candidate], tr)
-                intent = candidate
-                row["answers"][target].update(origin="translated", engines=getattr(tr, "trace_engines", []))
-                preserved = getattr(tr, "trace_terms", [])
+                saved = load_accepted(cache_key)
+                if saved and saved["fingerprint"] == fingerprint:
+                    intent = saved["intent"]
+                    engines, preserved, recoveries = saved["engines"], saved["preserved"], saved["recoveries"]
+                    logger.info("Reusing validated translation for intent %s", row["intent_key"])
+                else:
+                    tr = get_translator(source_lang)
+                    if hasattr(tr, "reset_trace"):
+                        tr.reset_trace()
+                    candidate = copy.deepcopy(intent)
+                    add_translations([candidate], tr)
+                    intent = candidate
+                    engines = getattr(tr, "trace_engines", [])
+                    preserved = getattr(tr, "trace_terms", [])
+                    recoveries = getattr(tr, "trace_recoveries", [])
+                    save_accepted(cache_key, {"fingerprint": fingerprint, "intent": intent, "engines": engines,
+                                              "preserved": preserved, "recoveries": recoveries})
+                row["answers"][target].update(origin="translated", engines=engines)
                 if preserved:
                     row["answers"][target]["preserved_terms"] = preserved
                     row["warnings"].append(f"Language {target}: source-grounded/approved terms intentionally retained; see preserved_terms")
-                recoveries = getattr(tr, "trace_recoveries", [])
                 if recoveries:
                     row["diagnostics"].append({"stage": "translation", "language": int(target), "status": "recovered", "attempts": recoveries})
                 if "local_model" in row["answers"][target]["engines"]:
@@ -154,10 +224,20 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
         elif len(unit["sources"]) == 1:
             row["answers"][str(3 - source_lang)].update(origin="translation_failed", error="Source answer could not be extracted")
         row["status"] = "failed" if row["errors"] else "complete"
+        failed_so_far += int(row["status"] == "failed")
+        logger.info("Hybrid intent %d/%d completed | Success: %d | Failed: %d | Rate: %.1f%%",
+                    unit_index, len(units), unit_index - failed_so_far, failed_so_far,
+                    (unit_index - failed_so_far) / unit_index * 100)
+        for error in row["diagnostics"]:
+            if error.get("status") == "failed":
+                logger.warning("Hybrid intent %s | Stage: %s | Language: %s | Code: %s | Location: %s",
+                               row["intent_key"], error.get("stage"), error.get("language"), error.get("code"), error.get("location", "section"))
         intents.append(intent)
         write_json(diagnostic, report)
     failed = sum(s["status"] == "failed" for s in report["sections"])
     report["status"] = "failed" if failed else "complete"
+    logger.info("HYBRID SECTION PROCESSING COMPLETED | Intents: %d | Success: %d | Failed: %d | Rate: %.1f%%",
+                len(units), len(units) - failed, failed, (len(units) - failed) / len(units) * 100 if units else 0)
     report["summary"] = {
         "source_sections": sum(len(d["sections"]) for d in documents), "intents": len(units),
         "matched_intents": len(matches), "unmatched_intents": sum(len(u["sources"]) == 1 for u in units),
@@ -166,6 +246,17 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
     validate_report(report, job_id=job_id, complete=not failed)
     write_json(diagnostic, report)
     if failed:
+        if portal_preview:
+            # A diagnostic preview is not a PIO export. Never include a
+            # rejected translation or an invalid generated phrase in it.
+            rows = preview_rows(intents)
+            for row in rows:
+                row["phrases"] = [p for p in row["phrases"] if p["text"].strip() and len(p["text"]) <= 1000]
+            preview = {"job_id": job_id, "status": "partial", "filename": documents[-1]["filename"],
+                       "message": f"{failed} section(s) have unavailable or incomplete content. No complete bilingual ZIP was published.",
+                       "report": report, "rows": rows}
+            validate_snapshot(preview, job_id)
+            write_snapshot(work_dir / "portal-preview.json", preview)
         return {"success": False, "report": report, "detail": f"Hybrid compilation has {failed} failed section(s). Every source section is accounted for; retry the failed generation/translation. No partial bilingual package was published."}
     bundle = job_dir.with_suffix(".zip")
     job_published = False
