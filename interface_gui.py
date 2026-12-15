@@ -262,6 +262,14 @@ def main():
 
     with col2:
         st.subheader("Output Format")
+        try:
+            config_response = requests.get(f"{API_BASE_URL}/translation/config", timeout=5)
+            config_response.raise_for_status()
+            translation_config = config_response.json()
+            if not isinstance(translation_config, dict):
+                translation_config = {}
+        except (requests.RequestException, ValueError):
+            translation_config = {}
         format_label = st.selectbox(
             "Result package format", ["PIO intent package"] if hybrid else ["Existing v2 results", "PIO intent package"]
         )
@@ -272,14 +280,29 @@ def main():
         if output_format == "pio":
             st.caption("One intent per heading, with questions and an answer for the selected language.")
             if hybrid:
-                st.info("Both languages: original answers for confirmed matches; Argos/local-model translation for every unmatched section. Either original file may be omitted.")
+                st.info("Both languages: original answers for confirmed matches; the configured translation engine handles unmatched sections. Either original file may be omitted.")
             else:
                 outputs = st.selectbox("Requested output languages", ["Source language only", "English + Arabic"])
                 translate = outputs == "English + Arabic"
             if translate or hybrid:
-                use_fallback = st.checkbox("Use local AI fallback for untranslated content", value=True)
-                translation_fallback = "lmstudio" if use_fallback else "none"
-                st.caption("Fallback uses the Model API URL and Model below. Only failed text segments are sent there. No cloud service is used unless you configure one.")
+                if translation_config.get("backend") == "translategemma":
+                    st.info(f"Translation: TranslateGemma — {translation_config.get('model') or '(model not configured)'} at {translation_config.get('base_url', '')}. Argos: {translation_config.get('argos_mode', 'off')}.")
+                    st.caption("Model availability and LM Studio template are verified on the test server; question generation uses the separate model below.")
+                    if st.button("Check translation model availability"):
+                        try:
+                            check = requests.get(f"{API_BASE_URL}/translation/readiness", timeout=12)
+                            check.raise_for_status()
+                            state = check.json()
+                            if state.get("ready"):
+                                st.success("Configured model ID is available. The translation template still needs a test request.")
+                            else:
+                                st.warning(state.get("error") or "Configured model ID was not found on the translation server.")
+                        except (requests.RequestException, ValueError):
+                            st.warning("Translation readiness could not be checked.")
+                else:
+                    use_fallback = st.checkbox("Use local AI fallback for untranslated content", value=True)
+                    translation_fallback = "lmstudio" if use_fallback else "none"
+                    st.caption("Fallback uses the Model API URL and Model below. Only failed text segments are sent there. No cloud service is used unless you configure one.")
             package_database = st.selectbox("Package database", ["oracle", "sql_server"])
             st.caption(
                 "Export metadata only; console lookups still use Oracle. "
@@ -426,7 +449,7 @@ def main():
                 key="names_reviewed",
             )
 
-    if translate:
+    if translate and translation_config.get("backend") != "translategemma":
         if lang is None:
             st.caption("Select the document language to check translation availability.")
         else:

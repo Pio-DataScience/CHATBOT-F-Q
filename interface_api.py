@@ -289,6 +289,7 @@ async def compile_document(
     output_format: str = Form(default="v2"),
     translate: bool = Form(default=False),
     translation_fallback: str = Form(default="none"),
+    translation_backend: str | None = Form(default=None),
     preserve_terms: str = Form(default="[]"),
     terminology_document_sha256: str | None = Form(default=None),
     package_database: str = Form(default="oracle"),
@@ -317,6 +318,17 @@ async def compile_document(
     uploads = [u for u in (file, english_file, arabic_file) if u is not None]
     hybrid = processing_mode == "hybrid"
     try:
+        backend = translation_backend or os.getenv("TRANSLATION_BACKEND", "argos")
+        translation_base = os.getenv("TRANSLATION_BASE_URL", "http://localhost:1234/v1")
+        translation_model = os.getenv("TRANSLATION_MODEL", "")
+        argos_mode = os.getenv("TRANSLATION_ARGOS_MODE", "off")
+        if backend not in {"argos", "translategemma"} or argos_mode not in {"off", "diagnostic", "fallback"}:
+            raise HTTPException(status_code=400, detail="Invalid translation backend configuration")
+        if (translate or hybrid) and backend == "translategemma":
+            if not hybrid and (not translation_model.strip() or not translation_base.startswith(("http://", "https://"))):
+                raise HTTPException(status_code=503, detail="Configure TRANSLATION_MODEL and TRANSLATION_BASE_URL on the compiler")
+            if translation_fallback != "none":
+                raise HTTPException(status_code=400, detail="Legacy LM Studio fallback cannot be combined with TranslateGemma")
         if processing_mode not in {"single", "hybrid"}:
             raise HTTPException(status_code=400, detail="processing_mode must be single or hybrid")
         if hybrid:
@@ -384,7 +396,7 @@ async def compile_document(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             image_mode = "assets"
-        if translate and not hybrid and not background:
+        if translate and not hybrid and not background and backend == "argos":
             try:
                 check_translation_ready(lang)
             except TranslationError as exc:
@@ -491,6 +503,9 @@ async def compile_document(
         elif translate:
             command.append("--translate")
             command.extend(["--translation-fallback", translation_fallback])
+        if hybrid or translate:
+            command.extend(["--translation-backend", backend, "--translation-base", translation_base,
+                            "--translation-model", translation_model, "--translation-argos-mode", argos_mode if backend == "translategemma" else "off"])
         if approved_terms:
             terms_file = temp_dir / "approved-names.json"
             terms_file.write_text(json.dumps(approved_terms, ensure_ascii=False), encoding="utf-8")
@@ -648,6 +663,41 @@ async def compile_document(
 async def get_translation_status():
     """Optional model readiness; ordinary compiler health does not require Argos."""
     return translation_status()
+
+
+@app.get("/translation/config")
+async def get_translation_config():
+    backend = os.getenv("TRANSLATION_BACKEND", "argos")
+    model = os.getenv("TRANSLATION_MODEL", "")
+    base = os.getenv("TRANSLATION_BASE_URL", "http://localhost:1234/v1")
+    return {"backend": backend, "model": model, "base_url": base,
+            "argos_mode": os.getenv("TRANSLATION_ARGOS_MODE", "off"),
+            "configured": bool(model.strip()) if backend == "translategemma" else backend == "argos",
+            "readiness": "not_checked"}
+
+
+@app.get("/translation/readiness")
+async def translation_readiness():
+    """Explicit check only; ordinary health and source-only jobs remain independent."""
+    import requests
+    backend = os.getenv("TRANSLATION_BACKEND", "argos")
+    if backend == "argos":
+        return {"backend": backend, **translation_status()}
+    model = os.getenv("TRANSLATION_MODEL", "").strip()
+    base = os.getenv("TRANSLATION_BASE_URL", "http://localhost:1234/v1").rstrip("/")
+    if backend != "translategemma" or not model or not base.startswith(("http://", "https://")):
+        return {"backend": backend, "ready": False, "error": "Translation model or endpoint is not configured"}
+    def check():
+        try:
+            response = requests.get(base + "/models", timeout=(3, 5))
+            response.raise_for_status()
+            data = response.json()
+            ids = [item.get("id") for item in data.get("data", []) if isinstance(item, dict)]
+            return {"backend": backend, "model": model, "ready": model in ids,
+                    "template_verified": False}
+        except (requests.RequestException, ValueError, AttributeError):
+            return {"backend": backend, "model": model, "ready": False, "error": "Translation endpoint unavailable"}
+    return await run_in_threadpool(check)
 
 
 @app.get("/health")

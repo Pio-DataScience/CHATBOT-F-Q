@@ -101,7 +101,7 @@ def validate_report(report, *, job_id, bundle_sha256=None, intent_keys=None, com
                 raise ValueError("Invalid answer provenance")
             origin = answer.get("origin")
             engines = answer.get("engines")
-            if not isinstance(engines, list) or any(not isinstance(e, str) or e not in {"argos", "local_model", "glossary"} for e in engines):
+            if not isinstance(engines, list) or any(not isinstance(e, str) or e not in {"argos", "local_model", "glossary", "translategemma"} for e in engines):
                 raise ValueError("Invalid translation engine provenance")
             if lang in sources:
                 if origin != "document" or answer.get("source_section_id") != sources[lang]["id"]:

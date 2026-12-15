@@ -246,11 +246,11 @@ def translation_status() -> dict:
     return {"directions": directions}
 
 
-def _chunks(text: str) -> list[str]:
+def _chunks(text: str, maximum=MAX_CHUNK_CHARS) -> list[str]:
     """Bound input without dropping any characters or splitting a word silently."""
     pieces = []
-    while len(text) > MAX_CHUNK_CHARS:
-        window = text[:MAX_CHUNK_CHARS]
+    while len(text) > maximum:
+        window = text[:maximum]
         boundaries = list(re.finditer(r"[.!?؟؛]\s+|\n+", window))
         end = boundaries[-1].end() if boundaries else window.rfind(" ")
         if end <= 0:
@@ -310,19 +310,33 @@ def _load_model(model_path: str):
 
 
 class Translator:
-    def __init__(self, source_lang: int, *, fallback=None, preserve_terms=(), allow_model_unavailable=False):
+    def __init__(self, source_lang: int, *, fallback=None, preserve_terms=(), allow_model_unavailable=False,
+                 backend="argos", translation_base="", translation_model="", argos_mode="off"):
         if type(source_lang) is not int or source_lang not in LANGUAGES:
             raise TranslationError("Translation requires language 1 (Arabic) or 2 (English)")
         self._preserve_terms = validate_terms(list(preserve_terms) if isinstance(preserve_terms, tuple) else preserve_terms)
         self.source_lang = source_lang
         self.target_lang = 3 - source_lang
-        try:
-            model = check_translation_ready(source_lang)
-            self._translator = _load_model(str(model))
-        except TranslationError:
-            if not (allow_model_unavailable and fallback is not None):
-                raise
-            self._translator = None
+        if backend not in {"argos", "translategemma"} or argos_mode not in {"off", "diagnostic", "fallback"}:
+            raise ValueError("Invalid translation backend or Argos mode")
+        if backend == "translategemma" and fallback is not None:
+            raise ValueError("Legacy local-model fallback cannot be combined with TranslateGemma")
+        self._backend, self._argos_mode = backend, argos_mode
+        self._argos = None
+        if backend == "translategemma":
+            from src.translategemma import TranslateGemma
+            try:
+                self._translator = TranslateGemma(translation_base, translation_model)
+            except ValueError as exc:
+                raise TranslationError(str(exc), code="translation_unavailable") from exc
+        else:
+            try:
+                model = check_translation_ready(source_lang)
+                self._translator = _load_model(str(model))
+            except TranslationError:
+                if not (allow_model_unavailable and fallback is not None):
+                    raise
+                self._translator = None
         self._cache = {}
         self._fallback = fallback
         self._rules = translation_rules()
@@ -375,6 +389,55 @@ class Translator:
         result = "".join(output)
         return result if not _result_issue(value, result, self.target_lang, rules) and _comparison_numbers(value) == _comparison_numbers(result) else None
 
+    def _get_argos(self):
+        if self._argos is None:
+            self._argos = _load_model(str(check_translation_ready(self.source_lang)))
+        return self._argos
+
+    def _gemma_translate(self, value, rules):
+        from src.translategemma import TranslateGemmaError
+        attempts, budget, last = 2, 1500, "processing_failed"
+        for attempt in range(1, 4):
+            if attempt > attempts:
+                break
+            try:
+                result = self._translator.translate(value, LANGUAGES[self.source_lang], LANGUAGES[self.target_lang], max_tokens=budget)
+                issue = _result_issue(value, result, self.target_lang, rules)
+                if not issue and _comparison_numbers(value) != _comparison_numbers(result):
+                    issue = "numeric facts changed in translation"
+                if not issue:
+                    return result
+                last = failure_code(issue)
+            except TranslateGemmaError as exc:
+                last = exc.code
+            if last == "model_truncated":
+                attempts, budget = 3, min(6000, budget * 2)
+            # TranslateGemma has no supported corrective system prompt: use
+            # bounded clause/placeholder recovery rather than repeating input.
+            if attempt == 1 and last != "model_truncated":
+                parts = _recovery_parts(value, rules["preserve"])
+                if 1 < len(parts) <= 25:
+                    output = []
+                    try:
+                        for index, part in enumerate(parts):
+                            if index % 2 or not part.strip() or not language_issue(part, self.target_lang, rules):
+                                output.append(part)
+                                continue
+                            match = re.fullmatch(r"(\s*)(.*?)(\s*)", part, re.DOTALL)
+                            lead, core, trail = match.groups()
+                            translated = self._translator.translate(core, LANGUAGES[self.source_lang], LANGUAGES[self.target_lang], max_tokens=budget)
+                            if _result_issue(core, translated, self.target_lang, {**rules, "_placeholders": []}) or _comparison_numbers(core) != _comparison_numbers(translated):
+                                raise TranslateGemmaError("language_validation")
+                            output.append(lead + translated + trail)
+                        candidate = "".join(output)
+                        if not _result_issue(value, candidate, self.target_lang, rules) and _comparison_numbers(value) == _comparison_numbers(candidate):
+                            self._trace_recoveries.append({"code": "translategemma_clause_recovery", "engine": "translategemma"})
+                            return candidate
+                    except TranslateGemmaError:
+                        pass
+                break
+        raise TranslationError("TranslateGemma translation could not be validated; no bilingual package was published.", code=last)
+
     def set_document_terms(self, terms):
         from src.document_terms import MAX_DOCUMENT_TERMS
         if not isinstance(terms, list) or len(terms) > MAX_DOCUMENT_TERMS or any(
@@ -413,7 +476,7 @@ class Translator:
         rules = getattr(self, "_rules", None) or translation_rules()
         glossary = rules[f"{LANGUAGES[self.source_lang]}-{LANGUAGES[self.target_lang]}"]
         masked, mapping = mask_terms(value, extra_spans=self._protected_spans(value) if _protected_spans is None else _protected_spans)
-        for chunk in _chunks(masked):
+        for chunk in _chunks(masked, maximum=1200 if getattr(self, "_backend", "argos") == "translategemma" else MAX_CHUNK_CHARS):
             match = re.fullmatch(r"(\s*)(.*?)(\s*)", chunk, re.DOTALL)
             leading, core, trailing = match.groups()
             if not core:
@@ -436,15 +499,40 @@ class Translator:
                     result = glossary[core]
                     engine = "glossary"
                 else:
-                    try:
-                        result = self._translator.translate(core)
-                        engine = "argos"
-                    except Exception:
-                        result = None
+                    if getattr(self, "_backend", "argos") == "translategemma":
+                        try:
+                            result = self._gemma_translate(core, chunk_rules)
+                            engine = "translategemma"
+                        except TranslationError:
+                            if self._argos_mode != "fallback":
+                                raise
+                            try:
+                                argos = self._get_argos()
+                            except TranslationError as exc:
+                                raise TranslationError("TranslateGemma failed and Argos fallback is unavailable", code="translation_unavailable") from exc
+                            previous = self._translator
+                            try:
+                                self._translator = argos
+                                result = self._retry_argos(core, chunk_rules)
+                                if result is None:
+                                    try:
+                                        result = argos.translate(core)
+                                    except Exception:
+                                        raise TranslationError("Argos fallback failed", code="translation_unavailable") from None
+                            finally:
+                                self._translator = previous
+                            engine = "argos"
+                            self._trace_recoveries.append({"code": "translategemma_failed_argos_fallback", "engine": "argos"})
+                    else:
+                        try:
+                            result = self._translator.translate(core)
+                            engine = "argos"
+                        except Exception:
+                            result = None
                 issue = _result_issue(core, result, self.target_lang, chunk_rules)
                 if not issue and engine == "argos" and getattr(self, "_argos_recovery", False) and _comparison_numbers(core) != _comparison_numbers(result):
                     issue = "numeric facts changed in translation"
-                if issue and getattr(self, "_argos_recovery", False) and self._translator is not None:
+                if issue and getattr(self, "_backend", "argos") == "argos" and getattr(self, "_argos_recovery", False) and self._translator is not None:
                     recovered = self._retry_argos(core, chunk_rules)
                     if recovered is not None:
                         result, engine, issue = recovered, "argos", None
@@ -474,6 +562,13 @@ class Translator:
                         issue = "numeric facts changed in translation"
                     if issue:
                         raise TranslationError(f"Fallback returned invalid target-language text ({issue}); no bilingual package was published.")
+                if engine == "translategemma" and self._argos_mode == "diagnostic":
+                    try:
+                        check = self._get_argos().translate(core)
+                        code = "argos_diagnostic_pass" if not _result_issue(core, check, self.target_lang, chunk_rules) and _comparison_numbers(core) == _comparison_numbers(check) else "argos_diagnostic_disagreement"
+                    except Exception:
+                        code = "argos_diagnostic_unavailable"
+                    self._trace_recoveries.append({"code": code, "engine": "argos"})
                 if len(self._cache) >= 4096:
                     self._cache.clear()
                     getattr(self, "_cache_engines", {}).clear()

@@ -18,6 +18,29 @@ If publication is temporarily unavailable, completed ZIP packages remain under `
 
 ## Installation
 
+### Optional TranslateGemma translation backend
+
+On the GPU test server, load TranslateGemma in LM Studio and obtain the **exact** model ID (the LM Studio display may truncate it):
+
+```powershell
+(Invoke-RestMethod http://localhost:1234/v1/models).data | Select-Object id
+```
+
+Configure the compiler's `.env` separately from its question-generation model:
+
+```dotenv
+TRANSLATION_BACKEND=translategemma
+TRANSLATION_BASE_URL=http://localhost:1234/v1
+TRANSLATION_MODEL=<exact-model-id>
+TRANSLATION_ARGOS_MODE=off
+```
+
+`off` never loads Argos; `diagnostic` runs a non-vetoing independent structural check; `fallback` tries Argos only if TranslateGemma fails. These checks do not establish semantic equivalence. Existing installations default to `argos` until explicitly configured. `--translation-backend`, `--translation-base`, `--translation-model`, and `--translation-argos-mode` provide CLI overrides; `--lm-base`/`--lm-model` remain question-generation settings. Legacy `translation_fallback=lmstudio` cannot be combined with TranslateGemma.
+
+The adapter sends the model's native single-user translation content part with `source_lang_code`, `target_lang_code`, and `text`, and accepts final plain text, not model-generated JSON. **Confirm on the GPU server that its LM Studio GGUF chat template accepts this payload**; some OpenAI-compatible servers do not forward these native fields. This implementation does not silently substitute a generic prompt. `GET /translation/readiness` checks whether the exact model appears in `/models`, but does not verify that the translation template works. Normal source-only health and compilation do not contact either translation engine. No model is automatically downloaded.
+
+Background submissions freeze translation settings into their durable command and checkpoint identity. A failed translated section remains a portal preview, not a complete ZIP. The native template, translation quality, GPU behavior, and bilingual outcomes must be verified on the test server before enabling this backend for production.
+
 Python 3.11 is recommended.
 
 ```powershell

@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import uuid
 from datetime import datetime
@@ -77,6 +78,10 @@ def build_parser():
     p.add_argument("--output-format", choices=["v2", "pio"], default="v2")
     p.add_argument("--translate", action="store_true", help="Include English and Arabic using offline Argos v1 models (PIO only)")
     p.add_argument("--translation-fallback", choices=["none", "lmstudio"], default="none", help="Opt in to the configured --lm-base/--lm-model for failed translation segments")
+    p.add_argument("--translation-backend", choices=["argos", "translategemma"], default=os.getenv("TRANSLATION_BACKEND", "argos"))
+    p.add_argument("--translation-base", default=os.getenv("TRANSLATION_BASE_URL", "http://localhost:1234/v1"))
+    p.add_argument("--translation-model", default=os.getenv("TRANSLATION_MODEL", ""))
+    p.add_argument("--translation-argos-mode", choices=["off", "diagnostic", "fallback"], default=os.getenv("TRANSLATION_ARGOS_MODE", "off"))
     p.add_argument("--preserve-terms-file", help="UTF-8 JSON array of names explicitly approved for this document only")
     p.add_argument("--package-database", choices=["oracle", "sql_server"], default="oracle")
     p.add_argument("--package-name", default=None)
@@ -110,6 +115,13 @@ def main(argv=None):
         parser.error("--translate is supported only with --output-format pio")
     if args.translation_fallback != "none" and not (args.translate or hybrid):
         parser.error("--translation-fallback requires --translate")
+    if (args.translate or hybrid) and args.translation_backend == "translategemma":
+        if not args.translation_model.strip():
+            parser.error("TranslateGemma requires an exact --translation-model or TRANSLATION_MODEL")
+        if args.translation_fallback != "none":
+            parser.error("Legacy --translation-fallback cannot be combined with TranslateGemma; use --translation-argos-mode")
+    if args.translation_backend == "argos" and args.translation_argos_mode != "off":
+        parser.error("--translation-argos-mode requires TranslateGemma")
     approved_terms = []
     if args.preserve_terms_file:
         if not (args.translate or hybrid):
@@ -195,6 +207,8 @@ def main(argv=None):
                 q_max_words=args.q_max_words, translation_fallback=args.translation_fallback,
                 preserve_terms=approved_terms, alignment=alignment, portal_preview=args.portal_preview,
                 checkpoint_dir=args.section_checkpoints,
+                translation_backend=args.translation_backend, translation_base=args.translation_base,
+                translation_model=args.translation_model, translation_argos_mode=args.translation_argos_mode,
             )
             if not result["success"]:
                 return compilation_failure(result["detail"])
@@ -207,6 +221,9 @@ def main(argv=None):
     if args.translate:
         try:
             translator_options = {"preserve_terms": approved_terms} if approved_terms else {}
+            if args.translation_backend != "argos":
+                translator_options.update(backend=args.translation_backend, translation_base=args.translation_base,
+                                          translation_model=args.translation_model, argos_mode=args.translation_argos_mode)
             if args.translation_fallback == "lmstudio":
                 translator_options["fallback"] = LocalModelFallback(args.lm_base, args.lm_model)
             translator = Translator(args.lang, **translator_options)

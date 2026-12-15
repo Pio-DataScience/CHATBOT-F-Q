@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subconsole,
                    gen_questions=False, lm_base="http://localhost:1234/v1", lm_model="",
                    qmin=3, qmax=8, q_max_words=12, translation_fallback="none",
-                   preserve_terms=(), alignment=None, translator_factory=None, portal_preview=False, checkpoint_dir=None):
+                   preserve_terms=(), alignment=None, translator_factory=None, portal_preview=False, checkpoint_dir=None,
+                   translation_backend="argos", translation_base="", translation_model="", translation_argos_mode="off"):
     work_dir, job_dir = Path(work_dir), Path(job_dir)
     if not re.fullmatch(r"[0-9a-f]{32}", job_id) or job_dir.name != job_id or job_dir.exists() or any(
         job_dir.with_suffix(suffix).exists() for suffix in (".zip", ".metadata.json", ".processing.json")
@@ -45,9 +46,10 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
     units = build_units(documents, matches)
     checkpoint = None
     if checkpoint_dir:
-        identity = ["hybrid-checkpoint/1", job_id, [(d["lang"], d["sha256"]) for d in documents], matches,
+        identity = ["hybrid-checkpoint/2", job_id, [(d["lang"], d["sha256"]) for d in documents], matches,
                     options, console, subconsole, gen_questions, lm_base, lm_model, qmin, qmax, q_max_words,
-                    translation_fallback, approved_terms, document_terms]
+                    translation_fallback, translation_backend, translation_base, translation_model, translation_argos_mode,
+                    "translation-validation/2", approved_terms, document_terms]
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         checkpoint = Path(checkpoint_dir) / digest
         checkpoint.mkdir(parents=True, exist_ok=True)
@@ -144,7 +146,11 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                     translators[lang] = translator_factory(lang)
                 else:
                     fallback = LocalModelFallback(lm_base, lm_model) if translation_fallback == "lmstudio" else None
-                    translators[lang] = Translator(lang, fallback=fallback, preserve_terms=approved_terms, allow_model_unavailable=fallback is not None)
+                    kwargs = {"fallback": fallback, "preserve_terms": approved_terms, "allow_model_unavailable": fallback is not None}
+                    if translation_backend != "argos":
+                        kwargs.update(backend=translation_backend, translation_base=translation_base,
+                                      translation_model=translation_model, argos_mode=translation_argos_mode)
+                    translators[lang] = Translator(lang, **kwargs)
                 if hasattr(translators[lang], "set_document_terms"):
                     translators[lang].set_document_terms([term["text"] for term in document_terms["terms"]])
             except TranslationError as exc:
@@ -208,6 +214,8 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                     save_accepted(cache_key, {"fingerprint": fingerprint, "intent": intent, "engines": engines,
                                               "preserved": preserved, "recoveries": recoveries})
                 row["answers"][target].update(origin="translated", engines=engines)
+                if "translategemma" in engines:
+                    row["answers"][target]["model"] = translation_model
                 if preserved:
                     row["answers"][target]["preserved_terms"] = preserved
                     row["warnings"].append(f"Language {target}: source-grounded/approved terms intentionally retained; see preserved_terms")

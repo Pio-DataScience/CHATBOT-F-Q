@@ -2,6 +2,8 @@
 
 ## Compatibility
 
+Optional `TRANSLATION_BACKEND=translategemma` selects a dedicated local translation endpoint (`TRANSLATION_BASE_URL`, `TRANSLATION_MODEL`) independently of question-model parameters. Its configured model identifier must match the model returned by LM Studio; the native TranslateGemma structured content template and plain-text output require deployment verification. `TRANSLATION_ARGOS_MODE=off|diagnostic|fallback` controls optional Argos use. Diagnostics are non-vetoing and do not certify meaning; fallback output is independently validated. The external hybrid report may include engine `translategemma` and the exact model ID. Existing PIO manifest and intent formats do not change. The durable background command and section-cache identity include backend, endpoint, model, Argos mode and validation-policy version. Prior Argos checkpoints are not reused as TranslateGemma output.
+
 The compiler defaults to schema version `2.0` and additionally supports selectable PIO intent packages. Consumers must inspect `manifest.json`: PIO packages declare `format="pio-chatbot-faq"` and `format_version=1`; existing packages declare `schema_version`. These version namespaces are independent. The results service continues to accept and expose previously produced `1.0` and `2.0` jobs.
 
 Machine-readable schemas are available at:
