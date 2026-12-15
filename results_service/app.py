@@ -592,6 +592,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             refreshing = status in {"queued", "processing", "publishing"}
             if refreshing:
                 body += "<p>This page refreshes automatically.</p>"
+            if status == "failed" and "report" in snapshot:
+                body += f"<p><a href='/api/v1/jobs/{job_id}/processing-report'>Download interrupted processing report (JSON)</a></p>"
             if status == "partial":
                 from src.results.report import answer_label
                 try:
@@ -941,7 +943,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from fastapi.responses import Response
         _require_api(request, db, "read", allow_session=True)
         if _job_row(db, job_id) is None:
-            raise HTTPException(404, "Job not found")
+            with db.connect() as connection:
+                snapshot = connection.execute("SELECT snapshot_json FROM compilation_snapshots WHERE job_id = ? AND status = 'failed'", (job_id,)).fetchone()
+            checkpoint = json.loads(snapshot["snapshot_json"]).get("report") if snapshot else None
+            if checkpoint is None:
+                raise HTTPException(404, "Processing report is not available")
+            return JSONResponse(checkpoint, headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{job_id}.processing.json"'})
         with db.connect() as connection:
             report = connection.execute("SELECT report_json FROM processing_reports WHERE job_id = ?", (job_id,)).fetchone()
         if report is None:

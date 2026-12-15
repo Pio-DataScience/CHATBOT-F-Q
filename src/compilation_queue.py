@@ -15,6 +15,7 @@ import requests
 
 from src.results.compilation import JOB_ID, validate_snapshot, write_snapshot
 from src.results.publisher import publish_bundle
+from src.results.report import MAX_REPORT_BYTES, validate_report, write_json
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,19 @@ def post_snapshot(url, token, snapshot, *, timeout=(3, 15)):
         return response.status_code == 200
     except requests.RequestException:
         return False
+
+
+def _read_diagnostic(path, limit):
+    try:
+        with path.open("rb") as source:
+            data = source.read(limit + 1)
+        if len(data) <= limit:
+            value = json.loads(data)
+            if isinstance(value, dict):
+                return value
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
 
 
 class CompilationWorker:
@@ -95,6 +109,7 @@ class CompilationWorker:
             command[command.index("--jobs-dir") + 1] = str(jobs)
             command.extend(["--section-checkpoints", str(directory / "accepted-sections")])
             post_snapshot(self.url, self.token, status("processing", "Processing sections and validating translations."), timeout=(2, 3))
+            timed_out = False
             with subprocess.Popen(command, cwd=self.root) as process:
                 started = monotonic()
                 while process.poll() is None:
@@ -102,6 +117,7 @@ class CompilationWorker:
                         process.kill()
                         return
                     if monotonic() - started >= 3600:
+                        timed_out = True
                         process.kill()
                         process.wait()
                         break
@@ -121,7 +137,41 @@ class CompilationWorker:
                 snapshot = validate_snapshot(json.loads(preview.read_text(encoding="utf-8")), job_id)
                 write_snapshot(outcome, snapshot)
             else:
-                write_snapshot(outcome, status("failed", "The compiler could not prepare a result. Check the compiler logs for this job ID."))
+                failure = _read_diagnostic(work / "compilation_error.json", 65536)
+                file_conflict = failure.get("code") == "windows_file_conflict"
+                checkpoint = _read_diagnostic(work / "processing_report.json", MAX_REPORT_BYTES)
+                diagnostics = queue_path(self.root / "output" / "failed")
+                extra = {}
+                if checkpoint:
+                    try:
+                        validate_report(checkpoint, job_id=job_id)
+                        checkpoint["status"] = "interrupted"
+                        checkpoint["bundle_sha256"] = None
+                        rows = checkpoint["sections"]
+                        extra = {"report": checkpoint, "progress": {"processed": sum(row["status"] != "pending" for row in rows), "total": len(rows)}}
+                    except (ValueError, TypeError, KeyError) as exc:
+                        logger.warning("Invalid checkpoint for job %s: %s", job_id, exc)
+                        extra = {}
+                try:
+                    diagnostics.mkdir(parents=True, exist_ok=True)
+                    if failure:
+                        write_snapshot(diagnostics / f"{job_id}.error.json", failure)
+                    if extra:
+                        write_json(diagnostics / f"{job_id}.processing.json", checkpoint)
+                except (OSError, ValueError) as exc:
+                    logger.warning("Could not save local diagnostics for job %s: %s", job_id, exc)
+                retry_marker = directory / "file-conflict-retry.json"
+                if file_conflict and not retry_marker.exists():
+                    write_snapshot(retry_marker, {"job_id": job_id})
+                    logger.warning("Windows file conflict interrupted job %s; retrying once with the same accepted-section cache", job_id)
+                    return
+                if file_conflict:
+                    message = "Windows denied a compiler file update even after retrying. Check the compiler output directory for file locks or permission problems."
+                elif timed_out:
+                    message = "The compiler reached its time limit before preparing a result."
+                else:
+                    message = "The compiler could not prepare a result. Check the compiler logs for this job ID."
+                write_snapshot(outcome, status("failed", message, **extra))
             # Sources needed only until the compiler has a durable outcome.
             shutil.rmtree(directory / "inputs", ignore_errors=True)
 

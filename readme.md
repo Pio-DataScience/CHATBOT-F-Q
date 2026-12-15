@@ -271,6 +271,8 @@ If you want Argos-only translation, uncheck **Use local AI fallback for untransl
 
 The compiler stores queued uploads and accepted-section checkpoints under `output/compilations/` until it can post the final outcome. If the compiler restarts during a job, it can reuse accepted questions and translations from that same job; a new upload starts a new job. Publication retries retain the completed output and do not rerun the models. Keep this queue on persistent storage and configure `RESULTS_PUBLISH_TOKEN` so the compiler can deliver results to the authenticated portal.
 
+On Windows, atomic checkpoint writes retry briefly when a file is locked. If a write still fails with a Windows access/sharing conflict, the worker retries compilation once with the same job ID and accepted-section cache. If the job cannot complete, the portal shows a failed job, with a **Download interrupted processing report** link when a checkpoint was saved. The compiler also keeps available diagnostics in `output/failed/<job-id>.processing.json` and `output/failed/<job-id>.error.json`. An interrupted report can contain pending intents; it is not a result package.
+
 #### Progress and LM Studio logs
 
 Both **Single document** and **Hybrid bilingual sources** log the question batch's language, planned items/initial model calls, current item/total, running successful/failed counts, success rate, recovered sections, model-call count, and a final summary with elapsed time. Strict early failures also print a stopped summary with remaining items. Hybrid mode additionally prints a union-of-sources plan, per-language question batch totals, and running/final intent totals for originals plus translated gaps.

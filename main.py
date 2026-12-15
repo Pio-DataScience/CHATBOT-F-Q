@@ -16,6 +16,7 @@ from src.results.pio import export_pio_job, pio_options
 from src.results.metadata import bundle_sha256, write_bundle_metadata
 from src.terminology import html_text, validate_terms, validate_terms_in_text
 from src.translation import LocalModelFallback, Translator, TranslationError
+from src.utils.atomic import is_windows_file_conflict
 from src.utils.files import ensure_dir, write_text
 
 
@@ -169,8 +170,11 @@ def main(argv=None):
 
     def compilation_failure(exc):
         logger.error("Compilation failed: %s", exc)
+        detail = {"detail": str(exc)}
+        if is_windows_file_conflict(exc):
+            detail["code"] = "windows_file_conflict"
         (outdir / "compilation_error.json").write_text(
-            json.dumps({"detail": str(exc)}, ensure_ascii=False), encoding="utf-8"
+            json.dumps(detail, ensure_ascii=False), encoding="utf-8"
         )
         return 2
 

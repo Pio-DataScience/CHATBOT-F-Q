@@ -204,6 +204,47 @@ def test_background_worker_retries_publication_without_recompiling(tmp_path, mon
     assert not directory.exists()
 
 
+def test_worker_restarts_once_on_windows_file_conflict_and_retains_interrupted_report(tmp_path):
+    import uuid
+    from contextlib import nullcontext
+    from src.compilation_queue import CompilationWorker, queue_path
+    from src.results.compilation import validate_snapshot, write_snapshot
+    from hybrid_helpers import compile_fixture
+
+    result, _ = compile_fixture(tmp_path)
+    checkpoint = result["report"]
+    job_id = checkpoint["job_id"]
+    checkpoint.update(status="processing", bundle_sha256=None)
+    worker = CompilationWorker(tmp_path, "http://results.test", "test-token")
+    directory = queue_path(worker.queue / job_id)
+    inputs = directory / "inputs"
+    inputs.mkdir(parents=True)
+    write_snapshot(directory / "request.json", {"filename": "example.docx", "command": ["compiler", "--out", "unused", "--jobs-dir", "unused"]})
+
+    def interrupted_process(command, **kwargs):
+        work = Path(command[command.index("--out") + 1])
+        work.mkdir(parents=True)
+        write_snapshot(work / "processing_report.json", checkpoint)
+        write_snapshot(work / "compilation_error.json", {"code": "windows_file_conflict", "detail": "Windows denied an update"})
+        process = SimpleNamespace(returncode=2, poll=lambda: 2)
+        return nullcontext(process)
+
+    publications = []
+    def post(url, token, snapshot, **kwargs):
+        publications.append(validate_snapshot(snapshot, job_id))
+        return True
+
+    with patch("src.compilation_queue.subprocess.Popen", side_effect=interrupted_process) as run, patch("src.compilation_queue.post_snapshot", side_effect=post):
+        worker.run_job(directory)
+        assert inputs.exists() and not (directory / "outcome.json").exists()
+        worker.run_job(directory)
+    assert run.call_count == 2 and not directory.exists()
+    assert publications[-1]["status"] == "failed"
+    report_path = tmp_path / "output" / "failed" / f"{job_id}.processing.json"
+    assert json.loads(report_path.read_text(encoding="utf-8")) == publications[-1]["report"]
+    assert publications[-1]["report"]["status"] == "interrupted"
+
+
 @pytest.fixture(autouse=True)
 def oracle_product_options(monkeypatch):
     bankbi_consoles = [

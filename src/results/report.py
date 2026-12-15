@@ -7,6 +7,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from src.utils.atomic import replace_with_retry
+
 
 REPORT_FORMAT = "faq-hybrid-processing/1"
 MAX_REPORT_BYTES = 8 * 1024 * 1024
@@ -28,7 +30,7 @@ def write_json(path, data):
             target.write(encoded)
             target.flush()
             os.fsync(target.fileno())
-        os.replace(name, path)
+        replace_with_retry(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
     return {"sha256": hashlib.sha256(encoded).hexdigest(), "size": len(encoded)}

@@ -9,6 +9,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from src.results.report import validate_report
+from src.utils.atomic import replace_with_retry
 
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
@@ -28,7 +29,7 @@ def write_snapshot(path, value):
             file.write(body)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -60,6 +61,11 @@ def validate_snapshot(value, job_id):
         progress = value["progress"]
         if not isinstance(progress, dict) or set(progress) != {"processed", "total"} or any(type(n) is not int for n in progress.values()) or not 0 <= progress["processed"] <= progress["total"]:
             raise ValueError("Invalid compilation progress")
+    if status == "failed" and "report" in value:
+        allowed.add("report")
+        report = validate_report(value["report"], job_id=job_id)
+        if report.get("status") != "interrupted" or report.get("bundle_sha256") is not None:
+            raise ValueError("Failed compilation requires an interrupted, unbundled checkpoint")
     if status == "partial":
         allowed |= {"report", "rows"}
         rows, report = value.get("rows"), value.get("report")
