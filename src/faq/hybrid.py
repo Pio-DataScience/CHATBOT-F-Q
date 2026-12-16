@@ -153,6 +153,8 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                     translators[lang] = Translator(lang, **kwargs)
                 if hasattr(translators[lang], "set_document_terms"):
                     translators[lang].set_document_terms([term["text"] for term in document_terms["terms"]])
+                if translation_backend == "translategemma" and hasattr(translators[lang], "set_name_checker"):
+                    translators[lang].set_name_checker(lm_base, lm_model)
             except TranslationError as exc:
                 translator_errors[lang] = str(exc)
                 raise
@@ -218,7 +220,7 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                     row["answers"][target]["model"] = translation_model
                 if preserved:
                     row["answers"][target]["preserved_terms"] = preserved
-                    row["warnings"].append(f"Language {target}: source-grounded/approved terms intentionally retained; see preserved_terms")
+                    row["warnings"].append(f"Language {target}: source-grounded, approved or context-classified terms intentionally retained; see preserved_terms")
                 if recoveries:
                     row["diagnostics"].append({"stage": "translation", "language": int(target), "status": "recovered", "attempts": recoveries})
                 if "local_model" in row["answers"][target]["engines"]:
@@ -241,6 +243,9 @@ def compile_hybrid(*, paths, work_dir, job_dir, job_id, options, console, subcon
                 logger.warning("Hybrid intent %s | Stage: %s | Language: %s | Code: %s | Location: %s",
                                row["intent_key"], error.get("stage"), error.get("language"), error.get("code"), error.get("location", "section"))
         intents.append(intent)
+        for translator in translators.values():
+            if hasattr(translator, "_metrics"):
+                logger.info("Translation metrics | %s", json.dumps(translator._metrics, sort_keys=True))
         write_json(diagnostic, report)
     failed = sum(s["status"] == "failed" for s in report["sections"])
     report["status"] = "failed" if failed else "complete"

@@ -20,6 +20,18 @@ from src.results.report import MAX_REPORT_BYTES, validate_report, write_json
 logger = logging.getLogger(__name__)
 
 
+def compilation_timeout():
+    """Overall attempt limit in seconds; zero disables it, not HTTP timeouts."""
+    value = os.getenv("COMPILATION_TIMEOUT_SECONDS", "0")
+    try:
+        seconds = int(value)
+        if seconds < 0:
+            raise ValueError
+        return seconds
+    except ValueError:
+        raise ValueError("COMPILATION_TIMEOUT_SECONDS must be a non-negative integer") from None
+
+
 def queue_path(path):
     """Keep nested checkpoint/export paths usable on Windows without a policy change."""
     path = Path(path).absolute()
@@ -92,6 +104,14 @@ class CompilationWorker:
         job_id = directory.name
         request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
         outcome = directory / "outcome.json"
+        retained = directory / "interrupted-published.json"
+        resume = directory / "resume.request"
+        if retained.exists():
+            if not resume.exists():
+                return
+            outcome.unlink(missing_ok=True)
+            retained.unlink(missing_ok=True)
+            resume.unlink(missing_ok=True)
 
         def status(state, message, **extra):
             return {"job_id": job_id, "filename": request["filename"], "status": state, "message": message, **extra}
@@ -110,13 +130,14 @@ class CompilationWorker:
             command.extend(["--section-checkpoints", str(directory / "accepted-sections")])
             post_snapshot(self.url, self.token, status("processing", "Processing sections and validating translations."), timeout=(2, 3))
             timed_out = False
+            timeout_seconds = compilation_timeout()
             with subprocess.Popen(command, cwd=self.root) as process:
                 started = monotonic()
                 while process.poll() is None:
                     if self.stop.wait(5):
                         process.kill()
                         return
-                    if monotonic() - started >= 3600:
+                    if timeout_seconds and monotonic() - started >= timeout_seconds:
                         timed_out = True
                         process.kill()
                         process.wait()
@@ -133,7 +154,7 @@ class CompilationWorker:
             preview = work / "portal-preview.json"
             if process.returncode == 0 and bundle.is_file():
                 write_snapshot(outcome, {"bundle": str(bundle)})
-            elif preview.is_file():
+            elif preview.is_file() and not timed_out:
                 snapshot = validate_snapshot(json.loads(preview.read_text(encoding="utf-8")), job_id)
                 write_snapshot(outcome, snapshot)
             else:
@@ -173,7 +194,8 @@ class CompilationWorker:
                     message = "The compiler could not prepare a result. Check the compiler logs for this job ID."
                 write_snapshot(outcome, status("failed", message, **extra))
             # Sources needed only until the compiler has a durable outcome.
-            shutil.rmtree(directory / "inputs", ignore_errors=True)
+            if not timed_out and json.loads(outcome.read_text(encoding="utf-8")).get("status") not in {"failed", "partial"}:
+                shutil.rmtree(directory / "inputs", ignore_errors=True)
 
         value = json.loads(outcome.read_text(encoding="utf-8"))
         if "bundle" in value:
@@ -186,5 +208,8 @@ class CompilationWorker:
                 logger.warning("Complete package %s retained for publication retry", job_id)
                 return
         elif not post_snapshot(self.url, self.token, value):
+            return
+        if value.get("status") in {"failed", "partial"}:
+            write_snapshot(retained, {"job_id": job_id})
             return
         shutil.rmtree(directory)

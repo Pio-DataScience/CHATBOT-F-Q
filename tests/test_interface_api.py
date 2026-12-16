@@ -201,7 +201,7 @@ def test_background_worker_retries_publication_without_recompiling(tmp_path, mon
         worker.run_job(directory)
         assert run.call_count == 1
         assert publish.call_count == (0 if fail else 2)
-    assert not directory.exists()
+    assert directory.exists() == fail
 
 
 def test_worker_restarts_once_on_windows_file_conflict_and_retains_interrupted_report(tmp_path):
@@ -238,7 +238,7 @@ def test_worker_restarts_once_on_windows_file_conflict_and_retains_interrupted_r
         worker.run_job(directory)
         assert inputs.exists() and not (directory / "outcome.json").exists()
         worker.run_job(directory)
-    assert run.call_count == 2 and not directory.exists()
+    assert run.call_count == 2 and directory.exists()
     assert publications[-1]["status"] == "failed"
     report_path = tmp_path / "output" / "failed" / f"{job_id}.processing.json"
     assert json.loads(report_path.read_text(encoding="utf-8")) == publications[-1]["report"]

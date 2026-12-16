@@ -78,6 +78,52 @@ def test_numeric_changes_and_missing_placeholders_are_rejected():
     assert not tr._cache
 
 
+def test_gemma_failure_reports_bounded_residual_tokens():
+    tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
+    with patch.object(tr._translator, "translate", return_value="افتح NovaProduct"):
+        with pytest.raises(TranslationError) as error:
+            tr.text("Open the product")
+    assert error.value.code == "language_validation"
+    assert error.value.diagnostics["residual_tokens"] == ["NovaProduct"]
+
+
+def test_gemma_numeric_failure_reports_counts_not_values():
+    tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
+    with patch.object(tr._translator, "translate", return_value="القيمة ٦"):
+        with pytest.raises(TranslationError) as error:
+            tr.text("Value 5")
+    assert error.value.code == "numeric_validation"
+    assert error.value.diagnostics == {"source_number_count": 1, "translated_number_count": 1}
+
+
+def test_contextual_name_check_retains_exact_source_phrase():
+    tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
+    tr.set_name_checker("http://localhost:1234/v1", "question-model")
+    with patch.object(tr._translator, "translate", return_value="افتح NovaProduct"), patch("src.translation.request_json", return_value={"retain": True}) as check:
+        assert tr.text("Open NovaProduct") == "افتح NovaProduct"
+        assert tr.text("Open NovaProduct") == "افتح NovaProduct"
+    assert check.call_count == 1
+    assert tr.trace_terms == ["NovaProduct"]
+    assert tr._metrics["cache_hits"] == 1
+
+
+def test_contextual_name_check_cannot_accept_invented_or_mixed_script():
+    tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
+    tr.set_name_checker("http://localhost:1234/v1", "question-model")
+    with patch.object(tr._translator, "translate", return_value="افتح Invented"), patch("src.translation.request_json", return_value={"retain": True}) as check:
+        with pytest.raises(TranslationError):
+            tr.text("Open NovaProduct")
+    check.assert_not_called()
+
+
+def test_contextual_name_check_rejects_ambiguous_decision():
+    tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
+    tr.set_name_checker("http://localhost:1234/v1", "question-model")
+    with patch.object(tr._translator, "translate", return_value="افتح NovaProduct"), patch("src.translation.request_json", return_value={"retain": "yes"}):
+        with pytest.raises(TranslationError):
+            tr.text("Open NovaProduct")
+
+
 def test_truncation_recovery_is_bounded():
     tr = Translator(2, backend="translategemma", translation_base="http://localhost:1234/v1", translation_model="exact-model")
     with patch.object(tr._translator, "translate", side_effect=TranslateGemmaError("model_truncated")) as model:
