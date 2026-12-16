@@ -18,12 +18,24 @@ class TranslateGemma:
         self.base_url, self.model = base_url.rstrip("/"), model.strip()
 
     def translate(self, text, source, target, *, max_tokens=1500):
-        # TranslateGemma's native template accepts exactly one user content
-        # part. The installation's LM Studio template must support these
-        # language-code fields; do not silently switch to a generic prompt.
-        payload = {"model": self.model, "temperature": 0, "max_tokens": max_tokens,
-                   "messages": [{"role": "user", "content": [{"type": "text", "source_lang_code": source,
-                                                                   "target_lang_code": target, "text": text}]}]}
+        
+        prompt = (
+            f"Translate the following text exactly from "
+            f"{'English' if source == 'en' else 'Arabic'} "
+            f"to {'Arabic' if target == 'ar' else 'English'}.\n"
+            "Return only the translated text. "
+            "Do not copy or repeat the source text.\n\n"
+            f"{text}"
+        )
+
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "user", "content": prompt},
+            ],
+        }
         try:
             response = requests.post(self.base_url + "/chat/completions", json=payload, timeout=(10, 120))
             response.raise_for_status()
